@@ -26,6 +26,20 @@ Each `Objects` stream starts with `IGAM`, a root block, then nested object block
 `<marker> <u32 size> 03 <handle cnum> <class u16> <pbase u16> ...`. Class and parameter ids index the
 stream's `GUIDS` table. See `native_scn/records.py` for the record grammar.
 
+### References
+
+Objects refer to each other with a small block, in which `<om>` is the stream's object marker:
+
+```
+<om> <u32 size> 06 <owner cnum> <handle cnum> <class u16>      an object of the same stream
+<om> <u32 size> 0e <owner cnum> <handle cnum> <class u16>      an object of another model's stream
+```
+
+The owner number stands for the stream that holds the object: all `06` references of a stream give the
+same number, and `0e` references give that of the other stream. This identifies the object exactly, without
+its name. It matters for skinning, because the skeleton is often a model of its own (134 of the 135
+envelopes of that kind in the test scenes were lost when only `06` was read).
+
 ### Block markers in XSI 3.x
 
 Markers are numbered per stream in first-use order. In 3.x streams the object/reference marker is `04`
@@ -90,6 +104,20 @@ On the 1-in-20 sample, 2,486 of 2,489 frozen meshes decode; 95% reproduce the st
 Live primitives (generator + operator stack, e.g. a cube with hundreds of `movecomponentop` used as bone
 display geometry in the ValveBiped rigs) store no frozen geometry; they are rebuilt from generator
 parameters (`native_scn/rebuild.py`, `primitives.py`) without the stacked operators.
+
+### Center operator
+
+"Move center" leaves the mesh where it is: it changes the object's transform and moves the points the
+other way. The file stores the changed transform, but the **points from before the operator**, so the
+importer has to apply it. The operator (class `08420bb0-f664-11d2-912f-00a0244eeb76`) is one of the
+polymsh's references and has the parameters `08420bb1..3` scaling, `bb4..6` rotation (degrees) and `bb7..9`
+translation, with the rest of the GUID as in the class: `p' = T R S p`. Several operators apply in the order of
+their handles; muted ones (`3aee24e1-8d73-11d3-aaf3-009027bc38c1` true) do nothing.
+
+229 of the 823 test scenes have such operators, on 864 meshes; 551 of them move points. Applying them gave
+the best fit in every skinned case, where the bind matrices show where the points belong. Three more
+parameters (`c9d4feb5..7-9312-11d3-848f-00a0c961747d`) turn the scaling axes; only one sample uses them, so such
+operators are not applied but listed in `softimage_unapplied_operators`.
 
 ## UVs (texture projections)
 
@@ -177,16 +205,26 @@ but no keys were found next to them; see [unknowns.md](unknowns.md).
 
 The envelope operator (class `470cf890-d3aa-11d0-996c-00a0243f0e60`) refers to: the polymsh, the mesh's
 global kinematic state (twice), the point cluster it applies to (`e4dd8e40`), the weight map
-(`c0fbfe80-e7f4-11d0-996d-00a0243f0e60`), then **one pair per deformer**: the deformer's bind matrix object
-(`12f18b50-d380-11d0-9225-08003629ea02`) followed by the deformer's global kinematic state (which
-identifies the deformer object).
+(`c0fbfe80-e7f4-11d0-996d-00a0243f0e60`), **the mesh's own bind matrix object**, the weight map again, then
+**one pair per deformer**: the deformer's bind matrix object (`12f18b50-d380-11d0-9225-08003629ea02`) followed by
+the deformer's global kinematic state (which identifies the deformer object). The pairs may be `0e` references
+into the skeleton's model.
 
-* **Bind matrix**: 16 compact doubles, a 4x4 matrix in row-vector convention (translation in the last
-  row): the deformer's global transform when the envelope was set.
-* **Weight map**: a header (deformer count, per-deformer display colours, point count, a point-sized
-  block of zeros), then a run-length encoded **deformer x point** matrix of float32 weights in percent.
-  Each run is a compact number `v = (skip << 16) | count` followed by `count` float32 values: skip `skip`
-  cells, then store `count` cells. Rows are deformers in operator order, columns the cluster's points.
+* **Bind matrix**: the deformer's global transform when the envelope was set, in one of two layouts:
+  * 16 compact doubles, a 4x4 matrix in row-vector convention (translation in the last row);
+  * `FSRT1010 <u32 size> <u16> <3 f64 scaling> <u8> <3 f64 translation> ATOR <u32> <u32 25> <u8 0>
+    <3 f64 XYZ angles in radians>`.
+* **The mesh's own bind matrix** is not followed by a kinematic state. Softimage places the points with it and
+  then moves them by the deformers only; the present transform of the mesh has no effect.
+* **Weight map**, after its parameter block: `<u8> <u32 size> <deformer count> <cnum> <u8>`, 5 bytes per
+  deformer (display colours), `<point count>`, a float32 per point (zeros), then a run-length encoded
+  **deformer x point** matrix of float32 weights in percent. Each run is a compact number
+  `v = (skip << 16) | count` followed by `count` float32 values: skip `skip` cells, then store `count` cells.
+  Rows are deformers in operator order, columns the cluster's points. A point's weights add up to 100, but
+  single weights may be negative or above 100.
+
+A point's position is then `sum(w_i * G_i(t) * B_i^-1) * B_mesh * p`, with the global matrices `G_i` and bind
+matrices `B_i` of the deformers.
 
 On Alyx (`models/Alyx_XSI/Scenes/A_gesture16.scn`) the matrix is 76 x 4,020, the runs consume the object
 to its last byte, and every point's weights sum to 100.

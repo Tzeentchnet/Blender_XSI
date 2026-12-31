@@ -23,6 +23,8 @@ archive root, `hl2/hl2`). Items are ordered roughly by expected value for the HL
 5. **Constraints and IK.** Every kinematic state references objects of classes `a2c21f92-96e3-11d3-b8a0-
    00a0c92469be` and `90994bb1-d357-11d2-8b80-00a024ee586f` (probably constraint / chain solver links).
    IK is not solved: if a chain is driven only by an animated effector, its bones stay at their stored pose.
+   `Samurai.scn` (see [refsources.md](refsources.md)) moves its skinned nulls with pose constraints, so they
+   follow its rig in Softimage but not in Blender. The `audit-fixes` branch has a first reader for them.
 6. **Frame rate and range.** The rate is inferred from key times (29.97 fits the HL2 scenes exactly); the
    scene's PlayControl settings were not located in the container.
 
@@ -58,37 +60,46 @@ archive root, `hl2/hl2`). Items are ordered roughly by expected value for the HL
 
 ### Envelopes
 
-18. **Weight map header**: after the deformer count comes a second count (`e4 03`), a colour table
-    (4 bytes per deformer) and a point-sized block of zero bytes whose meaning is unknown.
-19. Several envelope operators on one mesh, envelopes on non-mesh geometry, and envelopes in 2011+ scenes
-    were not seen / tested.
-    In the 1-in-8 batch, 19 envelopes failed to decode ("envelope weights could not be decoded"):
-    likely a different header or a point cluster whose element order is not the mesh order.
+18. **Weight map header**: the number after the deformer count and the point-sized block of zeros have no
+    known meaning.
+19. Of the 757 envelope operators in the test scenes, 14 give no skinning: 5 meshes were edited after they were
+    skinned, so the weights are for another number of points (a warning names them); 5 belong to meshes that are not
+    decoded; 4 deform curves. No scene with envelopes saved by a version after 4.2 was available.
+20. **Envelopes over several armatures.** Bones without a common bone parent form several armatures. Blender
+    applies one modifier after the other, which is only right for vertices that follow one armature. 4 of the 743
+    skinned test meshes have two; the visible case is `Lowidle_to_idle.scn`, where 35 of the crossbow's 2,242
+    vertices are off by up to 3.6 units.
+21. **Center operators with a scaling orientation** are not applied (see [native-format.md](native-format.md));
+    the only sample is `Proto_1.scn`.
 
 ### Container
 
-20. `.scntoc` files (37 in the archive) are XML tables of contents (model references, external files);
+22. `.scntoc` files (37 in the archive) are XML tables of contents (model references, external files);
     referenced models are not loaded. Referenced/external models (`.emdl` references) are not followed.
-21. Scenes with only a legacy `Contents` stream (very old saves) import hierarchy and transforms only.
+23. Scenes with only a legacy `Contents` stream (very old saves) import hierarchy and transforms only.
     The HL2 `.emdl` models use this legacy embedded-definition stream: on the 7 distinct models, 408
     objects have unidentified kinds and 50 polygon meshes have no recognized geometry blob, so they import
     as empties. Start: `models/Humans/Female/Models/Female_Rig/ValveBiped.emdl`.
 
 ## dotXSI
 
-22. **SI_CoordinateSystem**: MAX2XSI files declare `1,0,1,0,5,2` (Z up, Y out) but store Y-up data under a
+24. **SI_CoordinateSystem**: MAX2XSI files declare `1,0,1,0,5,2` (Z up, Y out) but store Y-up data under a
     -90° X `MAXSceneRoot`. The declaration is ignored; files without that root but with a Z-up
     declaration may need *Source Up Axis = Z*. No such file is in the corpus.
-23. **SI_Texture2D**: the projection matrix (16 values) is ignored; non-UV mapping types are approximated
+25. **SI_Texture2D**: the projection matrix (16 values) is ignored; non-UV mapping types are approximated
     with UVs; blending types 2 and 3 (both seen) are treated the same.
-24. **SI_Light type 3 orientation**: interpreted as Euler XYZ degrees of the light frame (light looking down
+26. **SI_Light type 3 orientation**: interpreted as Euler XYZ degrees of the light frame (light looking down
     local -Z). All 195 corpus lights are XSI's default infinite light; verify against Softimage.
-25. **SI_IK_Joint** values beyond the length (resolution `2D` / `DEFAULT`, preferred angles, joint limits)
+27. **SI_IK_Joint** values beyond the length (resolution `2D` / `DEFAULT`, preferred angles, joint limits)
     and **SI_IK_Root** chain lists are kept but not turned into IK constraints.
-26. **XSI_Mixer** values (`0,1,0,0,0,0`) and the third **XSI_Action** value are not interpreted.
-27. **SI_Cluster** has no element-type field in 3.0; the type is guessed from the name (Point / Polygon /
+28. **XSI_Mixer** values (`0,1,0,0,0,0`) and the third **XSI_Action** value are not interpreted.
+29. **SI_Cluster** has no element-type field in 3.0; the type is guessed from the name (Point / Polygon /
     Edge), and only point clusters become vertex groups.
-28. **dotXSI 5.0 / 6.0** templates (`XSI_Shape`/`XSI_VertexList`, `XSI_PolygonList`, `XSI_Transform`,
-    `XSI_Camera`...) follow the Crosswalk headers but no 5.0+ production files were available for testing.
-    Binary dotXSI is not supported.
-29. `models/props_borealis/iceberg01a.XSI` is an empty file (0 bytes).
+30. **dotXSI 6.0** was tested with 14 files from the Maya exporter, **1.x** with one file. No 5.0 file was
+    available, nor 6.0 files with mixer clips, several UV sets or shape animation.
+31. **Binary dotXSI**: only text compressed with zlib is read, and no real `bin` file was available to test
+    with. Any such file would help.
+32. **XSI_Extrapolation** (repeat or hold beyond a curve's keys) is reported as unsupported. No sample contains it,
+    not even `mot_repeat.xsi`, despite its name.
+33. **SI_Fog** and other scene effects are skipped.
+34. `models/props_borealis/iceberg01a.XSI` is an empty file (0 bytes).

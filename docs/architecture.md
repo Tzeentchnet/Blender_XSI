@@ -18,7 +18,7 @@
                                      │
                      blender_scene.py  ──  blender_mesh.py, blender_anim.py,
                                            blender_materials.py / native_materials.py,
-                                           images.py
+                                           images.py, blender_images.py, pic_image.py
                                      ▼
                            Blender objects, meshes, armatures, actions
 ```
@@ -36,14 +36,16 @@ turns into node trees, supplied to the builder through a `material_lookup` callb
 | `dotxsi.py` | no | Converts templates into `model` objects |
 | `model.py` | no | Scene description: objects, transforms, meshes, materials, curves, shape keys, actions |
 | `convert.py` | no | Axis conversion and batched (F, 4, 4) matrix math: Euler/quaternion matrices, compose, decompose |
-| `skeleton.py` | no | Chooses bones, groups them into armatures, computes rest matrices and bone lengths |
+| `skeleton.py` | no | Chooses bones, groups them into armatures, computes rest matrices, bone lengths and pose channels |
 | `images.py` | no | Finds image files from stored (often absolute Windows) paths |
+| `pic_image.py` | no | Decodes Softimage `.pic` images |
 | `primitives.py` | no | Polygon versions of live primitives when no frozen geometry is stored |
 | `native_scn/*` | no | Native container reader (vendored from Silica, extended for XSI 3.x) |
 | `native_import.py` | `build` only | Native scene → `model.Scene` (`to_model` is Blender independent) |
 | `blender_scene.py` | yes | Objects, parenting, cameras, lights, armatures, envelopes, animation |
 | `blender_mesh.py` | yes | Mesh creation with `foreach_set`, vertex groups, shape keys |
 | `blender_anim.py` | yes | Layered (slotted) actions, bulk keyframe insertion |
+| `blender_images.py` | yes | Loads images (packs decoded `.pic` files) and makes placeholders for missing ones |
 | `blender_materials.py` | yes | Principled BSDF materials for dotXSI materials |
 | `native_materials.py` | yes | Node trees for native render trees and XSI 3.x shaders |
 | `operators.py` | yes | `import_scene.softimage` operator (multi-file, drag and drop via a FileHandler) |
@@ -75,7 +77,10 @@ caches). Native 3.x scenes read in 0.05 - 0.5 s each.
   roots / joints / effectors and envelope deformers. `properties` become custom properties.
 * `model.AnimationCurve` stores frames and values as arrays, an interpolation, absolute Bézier handles
   (when the source has tangents), and the resolved target property (`location`, `rotation`, `scale`,
-  `visibility`, `shape_animation`) and component.
+  `visibility`, `shape_animation`, or `stack` for a step of a transform stack), component and mixer clip.
+* `model.Mesh.envelope_nodes` gives the deformer object behind each name in `envelope_weights`. Names alone are
+  not enough: two models may use the same ones, and a mesh may be skinned to another model's skeleton.
+* `model.SceneObject.base_pose` is in world space, `transform` relative to the parent.
 * `model.Mesh` stores `points (N, 3)`, `polygon_sizes (P,)`, `corner_vertices (L,)`, per-corner normals,
   UV and colour layers `(L, k)`, a per-polygon material index, envelope weights per deformer, clusters and
   shape keys.

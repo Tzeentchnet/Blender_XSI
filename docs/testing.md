@@ -10,10 +10,27 @@ PYTHONPATH=src python3 -m unittest discover -s tests -v
 | --- | --- |
 | `tests/test_dotxsi.py` | Original fixture: hierarchy, mesh attributes, envelopes, cameras, lights, error messages |
 | `tests/test_dotxsi_templates.py` | 3.0 production templates: `SI_Material` + `SI_Texture2D`, `kine.local` channels, CUBIC tangents, mixer actions, `SI_Angle`, indexed shapes, shape animation, dropped invalid polygons, clusters, custom parameter sets, infinite lights, parser edge cases |
-| `tests/test_conversion.py` | Euler / quaternion / matrix math, component remap = matrix conjugation, skeleton planning, image re-rooting and search, primitives |
+| `tests/test_dotxsi_versions.py` | The other generations: 1.x frames, 3.5 unnamed blocks, 3.6 game exports (numbered curve targets, world-space base poses, repeated names, several lights), 6.0 Crosswalk (named attribute lists, transform stacks, cameras), texture roles, compressed bodies |
+| `tests/test_conversion.py` | Euler / quaternion / matrix math, component remap = matrix conjugation, transform stacks, name lookup, skeleton planning, image re-rooting, search and its limits, primitives |
 | `tests/test_native_legacy.py` | XSI 3.x geometry layout (incl. non-minimal compact numbers), F-curve objects, frame-rate detection, envelope runs, bind matrices — on synthetic bytes |
-| `tests/test_native_scn.py` | Native container details (marker detection, class definitions) |
-| `tests/test_package.py` | Manifest and entry points |
+| `tests/test_native_scn.py` | Whole synthetic scenes: container, references between models, envelopes, center operators, damaged files |
+| `tests/test_pic_image.py` | `.pic` decoding |
+| `tests/test_package.py` | Manifest, entry points, version numbers |
+
+No Softimage file may be put in the repository, so `tests/native_files.py` builds small native scenes byte by byte.
+
+## Tests in Blender
+
+```sh
+blender --background --factory-startup --python-exit-code 1 --python tests/test_blender_integration.py
+```
+
+They import through the operator and check the evaluated scene: options, several files with a damaged one among
+them, skinning (native, across models, posed, two characters with the same bone names), one action per clip,
+shape animation, `.pic` textures and lights. The unit test command above skips them. They pass in Blender 5.2.2 and
+5.3.0.
+
+`.github/workflows/ci.yml` runs the unit tests and builds the extension on Linux and Windows, without Blender.
 
 ## Corpus
 
@@ -36,27 +53,52 @@ All 429 dotXSI files:
 | Result | Value |
 | --- | --- |
 | Files imported / failed / crashed | 429 / 0 / 0 |
-| Total time (parse + Blender data) | 113 s, slowest 8.8 s (`female_02.XSI`, 46 per-frame shape caches) |
+| Total time (parse + Blender data) | 62 s, slowest 6.3 s (`female_02.XSI`, 46 per-frame shape caches) |
 | Armatures / bones | 281 / 15,279 |
 | Files with animation | 354 |
 | Images referenced / missing | 182 / 0 |
-| Warnings | 2 (Advisor polygons referencing missing points) |
+| Warnings about the data | 2 polygon lists with missing points (Advisor); 176 files with an animated Biped but no skinning data for its mesh; 188 files with references to undefined materials |
 
-Native scenes, every 8th file (813 files): see the table at the end of this document.
+Native scenes, every 8th file (813 files) and the 10 `.emdl` models: see the table at the end of this document.
+All 38 samples of [refsources.md](refsources.md) that hold scenes import as well.
 
 ### World-matrix verification (`tools/verify_animation.py`)
 
 For each node and frame, the Blender world matrix (object `matrix_world`, or for bones
-`armature.matrix_world @ pose_bone.matrix @ R^-1`) is compared with `A · Π L_i(t) · A^-1` computed
-directly from the parsed file.
+`armature.matrix_world @ pose_bone.matrix @ K^-1`, see [conversion.md](conversion.md)) is compared with
+`A · Π L_i(t) · A^-1` computed directly from the parsed file. Enveloped meshes are left out, because Softimage
+ignores their own transform.
 
-| File | Node/frame pairs | Worst position error | Worst rotation error |
+| File (frames 0, 10, 20) | Node/frame pairs | Worst position error | Worst rotation error |
 | --- | ---: | ---: | ---: |
-| `models/Alyx_XSI/dotXSI/MaxAnims/Walk.xsi` | 284 | 3.3e-5 | 3.4e-6 |
-| `models/Humans/Female/dotXSI/female_01.XSI` | 440 | 1.0e-5 | 2.5e-6 |
-| `models/Barney_XSI/dotXSI/MaxAnims/Run_turn90_right.xsi` | 276 | 1.3e-4 | 2.5e-6 |
+| `models/Alyx_XSI/dotXSI/MaxAnims/Walk.xsi` | 213 | 3.1e-5 | 3.4e-6 |
+| `models/Humans/Female/dotXSI/female_01.XSI` | 330 | 1.0e-5 | 2.5e-6 |
+| `models/Barney_XSI/dotXSI/MaxAnims/Run_turn90_right.xsi` | 207 | 9.7e-5 | 2.2e-6 |
+| `player.xsi` (sample) | 168 | 2.0e-5 | 1.2e-5 |
+| `skeleton.xsi` (sample) | 78 | 9.0e-6 | 1.2e-5 |
+| `bone_skeleton.xsi`, `bone_pivot.xsi` (samples, transform stacks) | 48 | 1.0e-6 | 1.5e-7 |
 
 (Units are scene units; the characters are ~70 units tall, so errors are float32 rounding.)
+
+### Vertex verification
+
+Matrices do not show whether a mesh is skinned correctly, so two scripts calculated the world position of every
+vertex from the file (for skinned meshes with the formula in [native-format.md](native-format.md)) and compared it with
+the evaluated mesh in Blender. "Wrong" means that a vertex is off by more than rounding.
+
+| Meshes | Version 0.3.0 | Now |
+| --- | --- | --- |
+| dotXSI: 1,756 meshes in 289 files (archive and samples), static pose | 23 wrong, 31 not imported | all correct |
+| Native: 743 skinned meshes in 433 files, stored pose | 302 wrong | 1 wrong |
+
+The remaining one is `Crossbow` in `Lowidle_to_idle.scn` (35 of 2,242 vertices, see
+[unknowns.md](unknowns.md)). `Samurai.scn` and `skeleton.xsi` hold the same character in both formats: weights
+agree to 3.3e-8 and points to 6e-7.
+
+### Damaged files
+
+The readers were given 7,500 randomly cut or changed copies of real files. Each was read or rejected with an
+error message; none hung. A smaller version of this test is in `tests/test_native_scn.py`.
 
 ### Visual checks
 
@@ -68,21 +110,23 @@ at 29.97 fps.
 
 ## Native batch results
 
-Every 8th native scene (813 files, XSI 3.0 – 3.51), imported in Blender with default options:
+Every 8th native scene (813 files, XSI 3.0 – 3.51) and the 10 `.emdl` models, imported in Blender with default
+options:
 
 | Result | Value |
 | --- | --- |
-| Files imported / failed / crashed | 813 / 0 / 0 |
-| Objects | 9,108 meshes, 30,619 empties, 965 cameras, 795 lights |
-| Armatures / bones | 544 / 35,476 (428 files) |
-| Skinned meshes (Armature modifier from decoded envelopes) | 598 |
-| Files with animation | 342 |
-| Images referenced / missing | 1,390 / 62 (the missing files, e.g. `materialsrc\Models\fassassin\foot.TGA`, are not in the archive) |
+| Files imported / failed / crashed | 823 / 0 / 0 |
+| Total time | 327 s, slowest 6.5 s |
+| Objects | 9,791 meshes, 31,624 empties, 954 cameras, 761 lights |
+| Armatures / bones | 562 / 37,116 |
+| Skinned meshes (Armature modifier from decoded envelopes) | 742, plus one in `Samurai.scn` |
+| Files with animation | 344 |
+| Images referenced / missing | 1,311 / 42 (the missing files, e.g. `materialsrc\Models\fassassin\foot.TGA`, are not in the archive) |
 
-Remaining warnings: 377 files have no decodable materials (no shader definitions and no 3.x material
-clusters); 77 meshes have more than Blender's 8 UV maps (the extra projections are skipped, the merged map
-is kept); 19 envelopes could not be decoded; 48 files contain a legacy object stream (19 of them with no
-decodable objects); 21 meshes were not decoded (see [unknowns.md](unknowns.md)).
+Remaining warnings: 382 files have no decodable materials (no shader definitions and no 3.x material clusters); some
+meshes have more than Blender's 8 UV maps (the extra projections are skipped, the merged map is kept); 5 envelopes
+belong to an earlier version of their mesh; 40 F-curves could not be decoded; 55 files contain a legacy object
+stream (21 of them with no decodable objects); 54 meshes were not decoded (see [unknowns.md](unknowns.md)).
 
 The first run took 727 s, with one scene at 168 s: the UV reader tested every byte after each of ~13,500
 candidate value blocks. Searching only for the encodings of the node count brought the 23 slowest scenes

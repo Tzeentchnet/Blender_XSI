@@ -17,6 +17,7 @@ Softimage is right-handed, Y up; Blender is right-handed, Z up. The conversion i
   `P` on the right (`M' = A M A^-1 P`) and their children a `P^-1` on the left. Such objects and objects
   with quaternion transforms are animated by sampling matrices (see below).
 * SI_Camera / SI_Light with position + interest are placed with a look-at matrix in the parent's space.
+* Transform stacks (`XSI_Polymatricks`) and plain matrices are sampled as matrices as well.
 
 MAX2XSI exports (366 of the 429 dotXSI files) wrap the scene in `MAXSceneRoot` with a -90° X rotation
 that turns 3ds Max's Z-up data into Y-up, so the default conversion gives upright characters. Their
@@ -50,43 +51,56 @@ With *Skeletons = Armatures* (default), `skeleton.plan` chooses bones:
 
 Geometry:
 
-* Armature space is the parent node's frame. A bone's node matrix `N` is the product of converted local
-  rest transforms (base pose when present, otherwise the stored transform) down from the skeleton root.
-* Softimage chains point down local X, Blender bones down local Y, so the bone rest matrix is
-  `B = orthonormalize(N R)` with `R = Rz(-90°)`.
+* Armature space is the parent node's frame. A bone's rest matrix `N0` is its base pose, which files store
+  in **world space**, or, without one, its stored transform below its parent's rest matrix.
+* Softimage chains point down local X, Blender bones down local Y, so the bone's rest frame `B` is the
+  rotation closest to `N0 R` with `R = Rz(-90°)`. A Blender bone cannot store the scale or mirroring of its
+  node; the difference `K = N0^-1 B` is kept and used in the pose.
 * Length: the joint length when given; otherwise the largest projection of a child's offset onto the
-  node's X axis; otherwise half the parent's length (or half the median length).
+  node's X axis; otherwise half the parent's length (or half the median length). Blender derives a bone's
+  direction from its two ends, stored as 32-bit floats, so no bone is shorter than 1/500 of the skeleton's
+  largest coordinate: a shorter one could lose its direction and turn everything below it.
 * Meshes, cameras or lights carried by a bone node become objects parented to that bone; bone display
   meshes without UVs or weights are shown as wireframe and hidden from renders. Other nodes below a bone
-  are objects parented to the bone with `matrix_parent_inverse = T(0, -length, 0) R^-1`, which cancels
+  are objects parented to the bone with `matrix_parent_inverse = T(0, -length, 0) K^-1`, which cancels
   Blender's tail offset and the axis swap, so their basis stays their Softimage local transform.
 
 Pose: for a bone with parent bone `p`, the pose basis is
 
 ```
-basis(t) = B^-1 · B_p · R^-1 · L(t) · R          (root bones: B^-1 · L(t) · R)
+basis(t) = B^-1 · N0_p · L(t) · K          (root bones: B^-1 · L(t) · K)
 ```
 
-where `L(t)` is the node's converted local matrix at time `t`. This reproduces the Softimage world
-matrices exactly: the verification harness compares every bone's evaluated world matrix with an
-independent evaluation of the parsed file (worst error 3.3e-5 units / 3.4e-6 in rotation, float32
-precision) — see [testing.md](testing.md).
+where `L(t)` is the node's converted local matrix at time `t`. The bone's frame is then `N(t) K` for the
+node's matrix `N(t)`, and Blender's skinning matrix `N(t) K B^-1 = N(t) N0^-1` is Softimage's, also for
+scaled and mirrored nodes. When the stored transforms differ from the base pose, the armature is posed.
+See [testing.md](testing.md) for the checks.
 
-Enveloped meshes get vertex groups named after their deformers and an Armature modifier, and are parented
-to the armature object rather than to a bone (Softimage envelopes ignore the motion of the mesh's
-parents). With *Skeletons = Empties*, every node stays an object and weights are kept as vertex groups.
+Enveloped meshes get vertex groups named after their deformers and an Armature modifier. Softimage skins the
+mesh from where it stood when the envelope was made and ignores its present transform, its F-curves and the
+motion of its parents, so the mesh is placed at its base pose and parented to the armature object. If the
+deformers belong to several armatures, the mesh gets one modifier for each and a warning: Blender applies
+them one after the other, so vertices that follow bones of more than one armature may be slightly off.
+
+Blender's weights lie between 0 and 1. Softimage allows single weights below 0 % or above 100 %; those are
+limited, with an import note on the object.
+
+With *Skeletons = Empties*, every node stays an object and weights are kept as vertex groups.
 
 ## Animation
 
-All animation of a file goes into one layered action (`<file>` or `<file>|<clip>` when the file has a
-single mixer action), with one slot per animated datablock: objects, armatures and shape-key blocks.
-Keyframes are inserted with `keyframe_points.add` + `foreach_set`.
+Each mixer clip becomes one layered action (`<file>|<clip>`), with one slot per animated datablock: objects,
+armatures and shape-key blocks. The first one is assigned; the others are kept with a fake user, to be
+assigned in the Action editor. Curves outside clips go into the action `<file>`, or into that of the only
+clip if they drive other channels. The custom property `softimage_clips` names the clip. Keyframes are
+inserted with `keyframe_points.add` + `foreach_set`.
 
 * **Component-compatible objects**: each Softimage curve becomes one F-curve after the axis remap
   (values and handle values multiplied by the remap sign, scale and degrees → radians). CUBIC / HERMITE
   keys keep their Bézier handles (FREE handles); LINEAR and CONSTANT map to the same interpolation.
 * **Bones and other objects**: sampled. Frames are the union of all key frames; when any curve has
-  tangents, every integer frame in the range is added. Local matrices are built for all frames at once,
+  tangents or turns the node, every integer frame in the range is added (interpolating Euler angles is not
+  the same as interpolating the resulting rotations). Local matrices are built for all frames at once,
   converted, combined with the rest matrices and decomposed into location / quaternion / scale
   (quaternion signs kept continuous). Channels that never leave their identity value are not written.
 * **Visibility** curves key `hide_viewport` and `hide_render` (constant).
@@ -112,7 +126,13 @@ Image lookup (`images.ImageResolver`), in order:
    ancestor folder (up to six levels) — this finds `U:\hl2\hl2\materialsrc\...` inside the archive;
 3. the same with other image extensions (`.tga` → `.png`, `.psd`, ...);
 4. with *Search for Missing Images*, a file-name index of the nearest ancestor that contains a content
-   folder (`materialsrc`, `Pictures`, `textures`, ...), ranked by how many trailing folder names match.
+   folder (`materialsrc`, `Pictures`, `textures`, ...), ranked by how many trailing folder names match. The
+   index never starts at a drive, the user's home folder or anything above it, and stops after 200,000
+   folder entries, nearest folders first; a warning about a missing image says so when that happened.
 
-Missing images are created as placeholder images that point at the stored path, so they can be
+Softimage `.pic` images, which Blender cannot open, are decoded by `pic_image` (uncompressed and both
+run-length forms, 8 or 16 bits per channel) and packed into the `.blend` file. The custom property
+`softimage_source_file` keeps their path.
+
+Missing or unreadable images are created as placeholder images that point at the stored path, so they can be
 relinked in Blender.
