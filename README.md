@@ -1,10 +1,10 @@
-# Softimage Importer for Blender 5.2
+# Softimage Importer for Blender
 
-This Blender extension imports Autodesk Softimage files without requiring Softimage:
+This extension for Blender 5.2 and later imports Autodesk Softimage files without requiring Softimage:
 
 - dotXSI (`.xsi`), versions 1.x – 6.0
-- Native Softimage scenes and models (`.scn`, `.emdl`), including early XSI 1.x BMSH models and
-  XSI 2.x – 4.x Half-Life 2 source files
+- Native Softimage scenes and models (`.scn`, `.emdl`). Scenes of XSI 3.x, such as the Half-Life 2 source files,
+  import most completely; see [Supported data](#supported-data) for the other versions
 
 Geometry, materials and textures, skeletons (as armatures), skinning, shape animation and transform
 animation are converted. How each piece is read and converted, and what is still unknown, is documented
@@ -30,15 +30,17 @@ repository; [`docs/refsources.md`](docs/refsources.md) lists all public sample f
 
 ## Install
 
-Build a release archive with Blender's extension command:
+Download the extension archive (`io_scene_softimage-<version>.zip`) from the
+[releases](https://github.com/Tzeentchnet/Blender_XSI/releases), or build the current source, which writes the archive
+to `dist/`:
 
 ```sh
-blender --command extension build --source-dir src/io_scene_softimage --output-dir dist
+python3 tools/build_extension.py
 ```
 
-In Blender 5.2, open **Edit > Preferences > Extensions**, choose **Install from Disk**, and select
-`dist/io_scene_softimage-0.3.0.zip`. Import from **File > Import > Softimage (.xsi, .scn, .emdl)**, or
-drag files into the 3D viewport. Several files can be imported at once.
+In Blender, open **Edit > Preferences > Get Extensions**, choose **Install from Disk** in the menu at the top right,
+and select the archive. Import from **File > Import > Softimage (.xsi, .scn, .emdl)**, or drag files into the 3D
+viewport. Several files can be imported at once.
 
 ## Import options
 
@@ -49,7 +51,7 @@ drag files into the 3D viewport. Several files can be imported at once.
 | Scale | 1.0 | Uniform scale applied to positions |
 | Skeletons | Armatures | Build armatures from IK chains, envelope deformers and `Bip01` / `ValveBiped` hierarchies, or keep every node as an object (Empties) |
 | Materials / Image Textures / Search for Missing Images | on | Materials, image textures, and a bounded search for images whose stored path does not exist |
-| Animation / Shape Animation / Set Frame Range | on | F-curves, mixer actions, per-frame shape caches, scene frame range and rate |
+| Animation / Shape Animation / Set Frame Range | on | F-curves and mixer actions, per-frame shape caches, and the frame range and rate of files with animation |
 
 ## Supported data
 
@@ -62,12 +64,14 @@ drag files into the 3D viewport. Several files can be imported at once.
 | Several meshes, cameras or lights in one model | Supported, as child objects |
 | `SI_Material` + `SI_Texture2D` (3.0) | Supported: colours, specular power, shading model, image, repeat / offset / crop / mirror |
 | `XSI_Material` / `XSI_Shader` (3.5+) | Best effort: Phong-style parameters; colour, specular, normal and bump images |
-| `SI_FCurve` (constant, linear, Hermite, cubic) incl. `kine.local.*` names | Supported, tangents preserved |
-| `XSI_Mixer` / `XSI_Action` | One action per clip; the first is assigned, the others are kept in the file |
+| `SI_FCurve` (constant, linear, Hermite, cubic) on transforms, visibility and shapes | Supported, tangents preserved; curves on other parameters are reported and skipped |
+| `XSI_Mixer` / `XSI_Action` | One action per clip; the first is assigned, the others are kept in the `.blend` file |
 | `SI_ShapeAnimation` | Shape keys keyed by the `SHPANIM` curve |
 | `SI_Envelope`, IK chains, Biped hierarchies | Armature with vertex groups and Armature modifier |
 | Maya transforms with pivots and joint orientation (6.0) | Supported |
-| Cameras, lights, clusters, custom parameter sets | Supported |
+| Cameras, lights, custom parameter sets | Supported |
+| Clusters | Point clusters become vertex groups |
+| Instances | Empties that name their original |
 | Binary dotXSI | Only zlib-compressed text, untested with real files (otherwise re-export as ASCII) |
 
 The importer reports animated Biped exports that contain meshes but no `SI_Envelope` or
@@ -77,21 +81,26 @@ polygon-to-material assignments.
 
 ### Native `.scn` / `.emdl`
 
-| Data | XSI 1.x – 4.x | Softimage 6.x – 2015 |
-| --- | --- | --- |
-| Hierarchy, names, transforms, visibility | Supported | Supported |
-| Frozen polygon meshes | Supported (BMSH and sequential 3.x layouts) | Supported |
-| UV maps | Supported (sample-cluster ordering, partial projections merged) | Supported |
-| Materials and textures | Embedded Lambert / Phong / Cook-Torrance / Constant shaders; 3.x image clips | Render trees (Phong, Blinn, Lambert, Arnold, ...) |
-| Envelopes (skinning), also to another model's skeleton | Supported, bind matrices used as rest pose | Not supported in the one XSI 5.0 scene found; later versions untested |
-| Transform F-curves | Supported (frame rate detected, 29.97 for HL2) | Little tested |
-| Live primitives | Rebuilt from generator parameters (stacked operators ignored) | Same |
-| Expressions, constraints, mixer clips, NURBS | Stored as notes / not imported | Same |
+| Data | XSI 1.x – 3.x | XSI 4.0 – Softimage 2010 | Softimage 2011 – 2015 |
+| --- | --- | --- | --- |
+| Hierarchy, names, transforms, visibility | Supported | Supported | Supported |
+| Frozen polygon meshes | Supported, without vertex colours and custom normals | Same | Same |
+| UV maps | Supported; about 4 % of the meshes lose theirs | 4.0: about two thirds of the meshes; 4.2: supported; 5.0: not decoded | Untested: the samples store no UVs |
+| Materials and textures | Shader colours and the first image | Names and polygon assignment only | Main surface shader (Phong, Blinn, Lambert, Arnold, ...) and its colour image |
+| Envelopes (skinning), also to another model's skeleton | Supported, bind matrices used as rest pose | 4.x: supported; 5.0: not decoded | Untested |
+| Transform F-curves | Supported, frame rate detected from the keys | Supported | Untested |
+| Cameras and lights | Field of view, clipping, light type and cone; light colour and intensity are not decoded | Same | Also light colour, intensity and shadow |
+| Live primitives | Rebuilt from their parameters; of the operators on top, only "move center" is applied | Same | Same |
+| Expressions, constraints, mixer clips, NURBS | Expressions are stored as text, the others are not imported | Same | Same |
+
+Softimage 2010 is version 8.0 and Softimage 2011 version 9.0. The percentages come from the Half-Life 2 source
+archive (XSI 3.01 – 5.0). Later versions were only tested with the few scenes in
+[`docs/refsources.md`](docs/refsources.md).
 
 Validation on the Half-Life 2 source archive: all 429 dotXSI files and all 823 native scenes tried (one in
-eight, plus the `.emdl` models) import in Blender 5.2 without errors. The vertices of all 1,756 dotXSI meshes and
-of 742 of the 743 skinned native meshes match a separate calculation from the file. See
-[`docs/testing.md`](docs/testing.md).
+eight, plus the `.emdl` models) import in Blender 5.2 without errors, with the gaps shown in the table. In the
+archive and the public samples, the vertices of all 1,756 dotXSI meshes and of 742 of the 743 skinned native meshes
+tested match a separate calculation from the file. See [`docs/testing.md`](docs/testing.md), and [`docs/unknowns.md`](docs/unknowns.md) for what is missing.
 
 ## Texture lookup
 
@@ -104,7 +113,7 @@ Blender cannot open them itself.
 
 ## Development
 
-Run the Blender-independent tests:
+Run the Blender-independent tests (they need NumPy; in PowerShell, set `$env:PYTHONPATH = "src"` first):
 
 ```sh
 PYTHONPATH=src python3 -m unittest discover -s tests -v
@@ -119,9 +128,12 @@ blender --background --factory-startup --python-exit-code 1 --python tests/test_
 Corpus tools:
 
 ```sh
-PYTHONPATH=src python3 tools/survey.py <folder> [--step N]                      # parse without Blender
-blender -b --factory-startup --python tools/blender_batch.py -- <folder> out.jsonl   # import in Blender
-blender -b --factory-startup --python tools/verify_animation.py -- file.xsi 0 10 20  # check world matrices
+# parse without Blender
+python3 tools/survey.py <folder> [--step N]
+# import in Blender, with one line of results per file
+blender -b --factory-startup --python tools/blender_batch.py -- <folder> out.jsonl [--step N]
+# check world matrices at some frames
+blender -b --factory-startup --python tools/verify_animation.py -- file.xsi 0 10 20
 ```
 
 The package is split into a Blender-independent half (`dotxsi_parser`, `dotxsi`, `model`, `convert`,

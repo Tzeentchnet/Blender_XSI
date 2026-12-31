@@ -51,13 +51,14 @@ Coverage on the HL2 corpus (counts from the census in [testing.md](testing.md)):
 | `SI_Transform` (SRT / BASEPOSE), `XSI_Transform`, `XSI_BasePose` | 24,193 | local transform; base pose used as armature rest |
 | `SI_Visibility` | 23,826 | hidden objects are hidden in viewport and render |
 | `SI_GlobalMaterial` | 23,823 | object material; `BRANCH` propagates to children, `INHERITED` defers to the parent |
-| `SI_Mesh`, `SI_Shape` | 1,883 | `ORDERED` and `INDEXED` layouts; POSITION, NORMAL, COLOR, TEX_COORD_UV (with optional projection name) |
+| `SI_Mesh`, `SI_Shape` | 1,675 / 1,883 | `ORDERED` and `INDEXED` layouts; POSITION, NORMAL, COLOR, TEX_COORD_UV (with optional projection name) |
 | `SI_PolygonList`, `SI_TriangleList`, `SI_TriStrip` | 1,851 | polygons with per-corner normal / UV / colour indices and a material |
 | `XSI_Mesh`, `XSI_Shape`, `XSI_VertexList`, `XSI_PolygonList`, `XSI_TriangleList` | 0 (samples) | 5.0+ meshes, see below |
 | `XSI_Polymatricks` | 0 (samples) | Maya transform steps (pivots, joint orientation), applied in order instead of the plain transform |
 | `Frame`, `FrameTransformMatrix`, `Mesh`, `MeshMaterialList`, `SI_MeshNormals`, `SI_MeshTextureCoords` | 0 (sample) | dotXSI 1.x hierarchy and meshes |
 | `SI_ShapeAnimation` | 5 | per-frame `SI_Shape` caches → shape keys keyed by the `SHPANIM` curve |
 | `SI_Cluster` | 6 | point clusters → vertex groups |
+| `SI_Instance`, `XSI_Instance` | 0 | an empty that names its original in `softimage_instance_of` |
 | `XSI_CustomPSet` | 13 | parameters → custom properties (`<pset>.<name>`) |
 | `SI_Camera`, `XSI_Camera` | 197 | position + interest (3.0) or projection settings (5.0+) |
 | `SI_Light`, `XSI_Light` | 195 | point / spot / infinite; infinite lights store an orientation instead of an interest, point lights may only have a position |
@@ -95,7 +96,8 @@ transparency / reflectivity / roughness weights.
 The first texture feeds the base colour through an Image Texture node. Repeat, scale, offset and crop
 become a Mapping node; alternate (mirror) sets the extension to MIRROR; blending < 1 mixes the texture
 with the material colour; a transparency weight connects the image alpha. Non-UV projections are
-approximated with the mesh UVs (noted on the material).
+approximated with the mesh UVs (noted on the material). UV swap, the projection matrix and further textures are not
+used.
 
 ### XSI_Material
 
@@ -183,10 +185,11 @@ polygon-to-texture assignments cannot be inferred safely from geometry or from n
 ### Envelopes
 
 `SI_Envelope { <mesh>, <deformer>, <count>, (vertex, weight) x count }`. Weights are percentages in
-every file seen (detected per file: if any weight exceeds 1, all are divided by 100). Weights become
-vertex groups named after the deformer; deformers become bones, and the mesh gets an Armature modifier.
+every file seen (detected per file: if any weight exceeds 1, all are divided by 100), and limited to 0 – 100 %.
+Weights become vertex groups named after the deformer; deformers become bones, and the mesh gets an Armature modifier.
 Names are resolved like those of F-curves; when several models have a deformer of the same name, the one
 closest to the mesh in the hierarchy is used. Deformers that do not exist are reported.
 
 Softimage starts from the mesh's own base pose and ignores its later motion and that of its parents, so
-such a mesh is placed at its base pose and parented to the armature object, not to a bone.
+such a mesh is placed at its base pose and parented to the armature object, not to a bone (see
+[conversion.md](conversion.md)).

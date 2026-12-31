@@ -34,7 +34,8 @@ shape animation, `.pic` textures and lights. The unit test command above skips t
 
 ## Corpus
 
-Development used the Half-Life 2 source archive: 6,500 `.scn`, 429 non-empty `.xsi`, 10 `.emdl`.
+Development used the Half-Life 2 source archive: 6,500 `.scn`, 429 non-empty `.xsi`, 10 `.emdl` (see
+[README.md](README.md) for the versions).
 
 ### Parsing without Blender (`tools/survey.py`)
 
@@ -43,8 +44,21 @@ Development used the Half-Life 2 source archive: 6,500 `.scn`, 429 non-empty `.x
 | dotXSI files parsed | 428 / 430 | 429 / 429 non-empty (one file is 0 bytes) |
 | dotXSI parse time, whole corpus | 451 s | 37 s |
 | dotXSI F-curves attached to a transform channel | 0 (channel names not recognized) | 96,042 |
-| Native objects of unknown kind (1-in-20 sample) | 29,133 of ~30,000 | 90 |
-| Native frozen meshes decoded (1-in-20 sample) | 1 | 2,486 of 2,489 |
+| Native objects of unknown kind (`--step 20`) | 29,133 of ~30,000 | 89 of 31,341 |
+| Native frozen meshes decoded (`--step 20`) | 1 | 3,729 of 3,733 |
+
+"Before" is the first version of the native reader, measured on a slightly different 1-in-20 sample.
+
+UV sets, in the 813 scenes of every 8th file. "Lost" are meshes with stored UV values of which none was decoded;
+the importer does not report them.
+
+| Newest version | Meshes with projections | Lost |
+| --- | ---: | ---: |
+| 3.01 | 645 | 28 (4 %) |
+| 3.5 | 1,594 | 79 (5 %) |
+| 3.51 | 1,011 | 23 (2 %) |
+| 4.0 | 691 | 235 (34 %) |
+| 5.0 | 3 | 3 (the same in all 14 scenes of the archive) |
 
 ### Importing in Blender (`tools/blender_batch.py`)
 
@@ -57,7 +71,7 @@ All 429 dotXSI files:
 | Armatures / bones | 281 / 15,279 |
 | Files with animation | 354 |
 | Images referenced / missing | 182 / 0 |
-| Warnings about the data | 2 polygon lists with missing points (Advisor); 176 files with an animated Biped but no skinning data for its mesh; 188 files with references to undefined materials |
+| Warnings about the data | 2 polygon lists with missing points (Advisor); 177 files with an animated Biped but no skinning data for its mesh; 188 files with references to undefined materials |
 
 Native scenes, every 8th file (813 files) and the 10 `.emdl` models: see the table at the end of this document.
 All 39 samples of [refsources.md](refsources.md) that hold scenes import as well.
@@ -123,10 +137,11 @@ options:
 | Files with animation | 344 |
 | Images referenced / missing | 1,311 / 42 (the missing files, e.g. `materialsrc\Models\fassassin\foot.TGA`, are not in the archive) |
 
-Remaining warnings: 382 files have no decodable materials (no shader definitions and no 3.x material clusters); some
-meshes have more than Blender's 8 UV maps (the extra projections are skipped, the merged map is kept); 5 envelopes
-belong to an earlier version of their mesh; 40 F-curves could not be decoded; 55 files contain a legacy object
-stream (21 of them with no decodable objects); 54 meshes were not decoded (see [unknowns.md](unknowns.md)).
+Remaining warnings: 382 files have no decodable materials (among them nearly all files of XSI 4.0); 73 files have meshes
+with more than Blender's 8 UV maps (the extra projections are skipped, the merged map is kept); 5 envelopes
+belong to an earlier version of their mesh; 216 F-curves could not be decoded, all in `teleporttrail_Alyx.scn`;
+14 files, among them the `.emdl` models, contain legacy object streams (91 streams, 40 of them with no decodable
+objects); 54 meshes were not decoded, 50 of them in the `.emdl` models (see [unknowns.md](unknowns.md)).
 
 The first run took 727 s, with one scene at 168 s: the UV reader tested every byte after each of ~13,500
 candidate value blocks. Searching only for the encodings of the node count brought the 23 slowest scenes

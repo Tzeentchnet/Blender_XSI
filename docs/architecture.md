@@ -8,7 +8,8 @@
   dotxsi_parser.py  (structure scan, lazy values)   native_scn/  (CFB container, object streams)
             │                                         │   cfb.py, records.py, scene.py
   dotxsi.py         (template interpretation)         │   mesh.py, uvs.py, materials*.py,
-            │                                         │   envelope.py, animation.py, camlight.py
+            │                                         │   envelope.py, animation.py, camlight.py,
+            │                                         │   rebuild.py, movecomponent.py
             │                                    native_import.py (to_model)
             ▼                                         ▼
                       model.Scene  (Blender-independent, NumPy arrays)
@@ -25,7 +26,7 @@
 
 Both importers produce the same `model.Scene`, so hierarchy, armatures, skinning, animation, shape keys,
 cameras and lights are built by one code path (`blender_scene.SceneBuilder`). Materials are the one
-exception: native scenes carry render trees (2011+) or XSI 3.x shader objects that `native_materials`
+exception: native scenes carry render trees (2011 and later) or XSI 3.x shader objects that `native_materials`
 turns into node trees, supplied to the builder through a `material_lookup` callback.
 
 ## Modules
@@ -45,10 +46,25 @@ turns into node trees, supplied to the builder through a `material_lookup` callb
 | `blender_scene.py` | yes | Objects, parenting, cameras, lights, armatures, envelopes, animation |
 | `blender_mesh.py` | yes | Mesh creation with `foreach_set`, vertex groups, shape keys |
 | `blender_anim.py` | yes | Layered (slotted) actions, bulk keyframe insertion |
-| `blender_images.py` | yes | Loads images (packs decoded `.pic` files) and makes placeholders for missing ones |
+| `blender_images.py` | yes | Loads images (packs decoded `.pic` files), sets their alpha mode and makes placeholders for missing ones |
 | `blender_materials.py` | yes | Principled BSDF materials for dotXSI materials |
 | `native_materials.py` | yes | Node trees for native render trees and XSI 3.x shaders |
 | `operators.py` | yes | `import_scene.softimage` operator (multi-file, drag and drop via a FileHandler) |
+
+In `native_scn/`:
+
+| Module | Role |
+| --- | --- |
+| `cfb.py`, `records.py` | The compound file, and the objects, parameters and references of a stream |
+| `scene.py` | Class GUIDs, hierarchy, transforms, visibility, operator stacks, legacy `.emdl` streams |
+| `mesh.py`, `uvs.py` | Frozen polygon meshes in the three layouts, UV sets |
+| `rebuild.py`, `movecomponent.py` | Live primitives in Softimage's point order; move operators are read but not applied |
+| `materials.py`, `materials_v3.py` | Material libraries and render trees; XSI 1.x and 3.x shader objects |
+| `envelope.py`, `animation.py`, `camlight.py` | Skinning; F-curves and expressions; cameras and lights |
+
+Docstrings that mention `docs/research/scn-format.md` or `tools/sicapture/` come from
+[Silica](https://github.com/whoisit/silica); those files are in neither public repository. The format notes for this
+importer are in [native-format.md](native-format.md).
 
 ## Performance design
 
@@ -69,7 +85,7 @@ files. The current design:
 * **Envelope groups** are added with one `VertexGroup.add` call per distinct weight value.
 
 The same 429 files now parse in about 37 s (the remaining time is dominated by five 30 MB per-frame shape
-caches). Native 3.x scenes read in 0.05 - 0.5 s each.
+caches). Most native scenes are read in 0.01 - 1 s (median 0.1 s), the largest in about 6 s.
 
 ## Data flow details
 

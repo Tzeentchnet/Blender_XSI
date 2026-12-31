@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Materials of scenes saved by XSI 2.x - 4.x (no `TLShell/Shader Definitions` stream).
+"""Materials of scenes saved by XSI 3.x and earlier (no `TLShell/Shader Definitions` stream).
 
-Reverse engineered from the Half-Life 2 source scenes (see docs/native-format.md, "XSI 3.x materials"):
+Reverse engineered from the Half-Life 2 source scenes (see docs/native-format.md, "Materials (XSI 3.x)"):
 
 * Materials (class 4c4f7500, the same class as in later versions) live in the model's own object stream.
   A polymsh's cluster container (60f7ada0) refers to its polygon clusters (600e50f1); a cluster refers to

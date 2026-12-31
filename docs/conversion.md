@@ -31,9 +31,9 @@ applied (see [unknowns.md](unknowns.md)).
 | Model, null, effector without geometry | Empty (plain axes; single arrow for chain nodes when not in an armature) |
 | Polygon mesh | Mesh object; materials per polygon cluster; UV maps; colour attributes; custom normals |
 | Camera | Camera (perspective / orthographic, horizontal or vertical FOV, clipping) |
-| Light | Point / Sun (infinite) / Spot (cone, spread → blend); energy from intensity |
+| Light | Point / Sun (infinite) / Spot (cone, spread → blend); energy from intensity. In native scenes before Softimage 2011, colour and intensity are not decoded and get default values |
 | Chain root / joint / effector, deformer, biped node | Bone (see below) |
-| Custom parameter sets, expressions, unapplied operators, import notes | Custom properties |
+| Custom parameter sets, expressions, unapplied operators, import notes | [Custom properties](#custom-properties) |
 
 Invisible objects (`SI_Visibility 0`, native view visibility off) are hidden; render visibility off sets
 `hide_render`.
@@ -65,6 +65,7 @@ Geometry:
 * Blender derives a bone's direction from its two ends, stored as 32-bit floats, so no bone is shorter than
   1/500 of the skeleton's largest coordinate: a shorter one could lose its direction and turn everything
   below it.
+* Armatures are drawn in front of the meshes, those with more than 60 bones as sticks and the others as octahedra.
 * Meshes, cameras or lights carried by a bone node become objects parented to that bone; bone display
   meshes without UVs or weights are shown as wireframe and hidden from renders. Other nodes below a bone
   are objects parented to the bone with `matrix_parent_inverse = T(0, -length, 0) K^-1`, which cancels
@@ -81,14 +82,15 @@ node's matrix `N(t)`, and Blender's skinning matrix `N(t) K B^-1 = N(t) N0^-1` i
 scaled and mirrored nodes. When the stored transforms differ from the base pose, the armature is posed.
 See [testing.md](testing.md) for the checks.
 
-Enveloped meshes get vertex groups named after their deformers and an Armature modifier. Softimage skins the
-mesh from where it stood when the envelope was made and ignores its present transform, its F-curves and the
-motion of its parents, so the mesh is placed at its base pose and parented to the armature object. If the
-deformers belong to several armatures, the mesh gets one modifier for each and a warning: Blender applies
-them one after the other, so vertices that follow bones of more than one armature may be slightly off.
+Enveloped meshes get vertex groups named after their deformers and an Armature modifier. Softimage skins the mesh from
+where it stood when the envelope was made and ignores its present transform, its F-curves and the motion of its
+parents. Where that makes a difference, the mesh is placed at its base pose and parented to the armature object; its
+own transform curves are then left out. If the deformers belong to several armatures, the mesh gets one modifier for
+each and a warning: Blender applies them one after the other, so vertices that follow bones of more than one armature
+may be slightly off.
 
 Blender's weights lie between 0 and 1. Softimage allows single weights below 0 % or above 100 %; those are
-limited, with an import note on the object.
+limited, with an import note on the object in native scenes.
 
 With *Skeletons = Empties*, every node stays an object and weights are kept as vertex groups.
 
@@ -108,27 +110,32 @@ inserted with `keyframe_points.add` + `foreach_set`.
   the same as interpolating the resulting rotations). Local matrices are built for all frames at once,
   converted, combined with the rest matrices and decomposed into location / quaternion / scale
   (quaternion signs kept continuous). Channels that never leave their identity value are not written.
-* **Visibility** curves key `hide_viewport` and `hide_render` (constant).
+* **Visibility** curves key `hide_viewport` and `hide_render` (constant). Those of nodes that became bones are left
+  out.
 * **Shape animation** keys shape-key values (see [dotxsi.md](dotxsi.md)).
 * Native curves: key times in seconds are multiplied by the detected frame rate; handles likewise.
 
-With *Set Frame Range*, the scene frame range and rate come from `SI_Scene` (dotXSI) or from the key
-range and detected rate (native). Non-integer rates (29.97) use `fps = 30, fps_base = 30 / 29.97`.
+With *Set Frame Range*, and if the file has animation, the scene frame range and rate come from `SI_Scene` (dotXSI)
+or from the key range and detected rate (native). Non-integer rates (29.97) use `fps = 30, fps_base = 30 / 29.97`.
 
 ## Materials and textures
 
-dotXSI materials: see [dotxsi.md](dotxsi.md). Native materials: render trees of 2011+ scenes are converted
-by `native_materials` (Phong, Blinn, Lambert, Constant, Architectural, Arnold/Softimage Standard, Standard
-Surface families); XSI 3.x materials become Principled BSDF materials with the diffuse / specular colours
-of their Phong or Material__N shader, an Image Texture on the base colour and a UV Map node set to the
-texture's projection.
+dotXSI materials: see [dotxsi.md](dotxsi.md). Native materials are converted by `native_materials`, depending on the
+version that saved the scene:
+
+* **XSI 3.x**: Principled BSDF materials with the diffuse / specular colours of their Phong or Material__N shader, the
+  first image on the base colour and a UV Map node set to the texture's projection. XSI 1.x models give colours only.
+* **XSI 4.0 – Softimage 2010**: the shaders are not decoded. Polygons get plain materials with the right names.
+* **Softimage 2011 and later**: the surface shader of the render tree (Phong, Blinn, Lambert, Architectural,
+  Arnold/Softimage Standard, Standard Surface → Principled BSDF; Constant, Incandescent → Emission) with its values and
+  an image connected directly to its main colour. Other nodes are listed in `si_import_notes`.
 
 Image lookup (`images.ImageResolver`), in order:
 
 1. the stored path (with `[Project Path]` substituted);
 2. **re-rooting**: every trailing part of the stored path (`materialsrc/Models/Alyx/alyxboot.tga`,
-   `Models/Alyx/alyxboot.tga`, ...) below the scene folder, its Softimage project, `Pictures`, and each
-   ancestor folder (up to six levels) — this finds `U:\hl2\hl2\materialsrc\...` inside the archive;
+   `Models/Alyx/alyxboot.tga`, ...) below the scene folder, its Softimage project, and each ancestor folder (up to six
+   levels) with its `Pictures` and `Source` folders — this finds `U:\hl2\hl2\materialsrc\...` inside the archive;
 3. the same with other image extensions (`.tga` → `.png`, `.psd`, ...);
 4. with *Search for Missing Images*, a file-name index of the nearest ancestor that contains a content
    folder (`materialsrc`, `Pictures`, `textures`, ...), ranked by how many trailing folder names match. The
@@ -139,8 +146,33 @@ Softimage `.pic` images, which Blender cannot open, are decoded by `pic_image` (
 run-length forms, 8 or 16 bits per channel) and packed into the `.blend` file. The custom property
 `softimage_source_file` keeps their path.
 
-Images are set to *Channel Packed* alpha. Game textures often keep a mask in the alpha channel, and Blender's
-default (*Straight*) shows black wherever that mask is 0.
+Images that the importer loads are set to *Channel Packed* alpha. Game textures often keep a mask in the alpha
+channel, and Blender's default (*Straight*) shows black wherever that mask is 0.
 
 Missing or unreadable images are created as placeholder images that point at the stored path, so they can be
 relinked in Blender.
+
+## Custom properties
+
+What has no counterpart in Blender is kept in custom properties:
+
+| On | Property | Contents |
+| --- | --- | --- |
+| Objects | `softimage_template` | The template the object came from (`SI_Model`, ...), or `native:<kind>` |
+| | `softimage_import_notes` | What was changed or left out |
+| | `softimage_unapplied_operators`, `softimage_expressions` | Native scenes: operators without effect in Blender, expressions as text |
+| | `softimage_kind`, `softimage_model` | Native scenes: the kind of an object without a counterpart (such as `crvlist`); a model |
+| | `softimage_global_material`, `softimage_material_propagation` | `SI_GlobalMaterial` |
+| | `softimage_ik_chain`, `softimage_light_type`, `softimage_instance_of`, `softimage_shape_animation_curve` | Values of `SI_IK_Root`, `SI_Light`, `SI_Instance` and the name of the shape curve |
+| | `softimage_bone_display` | Marks a mesh that only shows a bone |
+| | `<set>.<parameter>` | Custom parameter sets |
+| Bones | `softimage_role` | `IK_ROOT`, `IK_JOINT`, `IK_EFFECTOR` or `DEFORMER` |
+| Actions | `softimage_clips` | The mixer clip |
+| Cameras | `softimage_aspect` | Aspect ratio |
+| Materials (dotXSI) | `softimage_shader`, `softimage_texture`, `softimage_ambient`, `softimage_specular_power` | Shader, image path and values without a Principled BSDF input |
+| | `softimage_import_notes`, `softimage_missing_definition` | What was left out; the name of a material the file does not define |
+| Materials (native) | `si_shader`, `si_library`, `si_import_notes` | Shader, material library, what was left out |
+| Images | `softimage_source_file` | The `.pic` file an image was decoded from |
+
+A node that becomes a bone has no object, so its other properties, such as expressions, are only kept when it carries
+a mesh, camera or light, or with *Skeletons = Empties*.

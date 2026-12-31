@@ -3,8 +3,19 @@
 Native scenes and models are Microsoft Compound File Binary (OLE2 "structured storage") containers.
 The vendored reader (`native_scn/`, originally from Silica, reverse engineered on Softimage 6.x - 2015
 scenes) was extended for scenes and models saved by **XSI 1.x - 4.x**, including the versions used for
-the Half-Life 2 sources (`TLShell/VersionInfo` lists saves such as `3.01.2002.1127`,
-`3.5.2003.0520`, `3.51.2003.1208`).
+the Half-Life 2 sources.
+
+`TLShell/VersionInfo` lists the versions that saved the file (`3.01.2002.1127::Regular Save`, ...), not always in
+order; the newest one tells the format. The main differences:
+
+| Newest version | Mesh layout | Materials | UVs |
+| --- | --- | --- | --- |
+| XSI 1.x models (`.emdl`), no `VersionInfo` | BMSH | shader objects in the model's stream | - |
+| 3.01 - 3.51 | sequential | shader objects in the model's stream | decoded |
+| 4.0 | sequential | in `TLShell/Sources`, **not decoded** | a third of the meshes **not decoded** |
+| 4.2 | sequential | library in `TLShell/Sources`, shaders **not decoded** | decoded |
+| 5.0 - 8.0 | arrays | the same | **not decoded** in 5.0 |
+| 9.0 (Softimage 2011) and later | arrays | library and render trees | as in 2015 |
 
 Notation: `cnum` is the compact unsigned integer (high nibble F/E/D/C = 4/12/20/28 value bits), `cdouble`
 the compact double (`ff` 0, `fe` 1, `fd` -1, `fc` f64, `fb` f32, `fa` i32, `f9` i16, `f8` i8). GUIDs are
@@ -49,13 +60,13 @@ derived the parameter marker as `object marker - 2` and so found no parameters i
 512 bytes into the object (3.x texture nodes put their UV projection name first), and references are
 scanned even when no parameter block is found.
 
-Effect on a 1-in-20 sample of the corpus: objects of unknown kind went from 29,133 to 90; meshes found
-from 10 to 3,172.
+Effect on a 1-in-20 sample of the corpus (about 31,000 objects): objects of unknown kind went from 29,133 to 89,
+polygon meshes found from 10 to about 4,500 (frozen and live).
 
 ## Polygon meshes (XSI 1.x BMSH layout)
 
-Early `.emdl` files can store frozen geometry in nested `BMSH0010` / `CMSH2010` chunks. The
-`MSHI2010` table is followed by polygon-node, point, edge and polygon tables:
+Early `.emdl` files can store frozen geometry in nested `BMSH0010` / `CMSH2010` chunks (the tags are stored
+byte-reversed, as `HSMB0010`...). The `MSHI2010` table is followed by polygon-node, point, edge and polygon tables:
 
 ```
 <nnodes> <capacity> <stride>
@@ -98,12 +109,21 @@ npolys x (<size> <size node cnums>)                polygons as node indices
 Compact numbers are **not always written at their shortest width** (3486 appears as `de d9 00`, a 20-bit
 form), so every search tries all widths. The decode is self-validating: node vertices are below `npts`,
 the point header immediately follows the node table, and the polygon list uses every node exactly once.
-On the 1-in-20 sample, 2,486 of 2,489 frozen meshes decode; 95% reproduce the stored edge count exactly
+On the 1-in-20 sample, 3,729 of 3,733 frozen meshes decode; 95% reproduce the stored edge count exactly
 (the rest are reported as "not checked", see [unknowns.md](unknowns.md)).
 
 Live primitives (generator + operator stack, e.g. a cube with hundreds of `movecomponentop` used as bone
 display geometry in the ValveBiped rigs) store no frozen geometry; they are rebuilt from generator
 parameters (`native_scn/rebuild.py`, `primitives.py`) without the stacked operators.
+
+### Later layout (5.0 and later)
+
+The blob starts with the same four counts, followed by arrays:
+
+* integers: `f0 f1 <range> <width> f1 <n> <width> <n>`, then `n` elements of `width` bytes. The first and last three
+  elements are framing. `range` is the bound of the values: the point count for vertex indices, the node count for
+  polygon starts;
+* doubles: `f0 f1 <count> <element size> <count>`, then the values (points: element size 24 = x, y, z).
 
 ### Center operator
 
@@ -132,6 +152,9 @@ lists every node in its own order: `<marker> <u32> 01 e5 05 00 ff 00 ff <count> 
 byte after the size is `01`, where later versions write `00`). Ordered this way, Alyx's projections give
 1.08 - 1.26 distinct UVs per vertex (real seams) instead of ~4.5 (noise), and the two main projections
 partition the mesh (8,378 + 11,248 nodes of 19,567).
+
+Not every UV set is found: scenes of 4.0 and 5.0 also write other layouts (see [unknowns.md](unknowns.md)). A
+projection without stored values (an implicit one, as in `SimpleShader_CGFX.scn`) gives no UV map either.
 
 When a mesh has several partial projections (merged meshes), each becomes a UV map with zeros where it
 has no value, and a merged `UVMap` (first projection that covers a corner wins) is added first.
@@ -165,6 +188,29 @@ XSI 1.x BMSH models can instead embed named Lambert, Phong, Cook-Torrance and Co
 their material and polygon-cluster objects. Their diffuse colours are imported directly; external
 images are not inferred when the package contains no image sources.
 
+## Materials (XSI 4.x and later)
+
+`TLShell/Sources` holds the material libraries, materials and shaders, with its GUID table in
+`TLShell/Sources_GUIDS`. In 4.0 that table stream does not exist and the materials are not read. Meshes and clusters
+name their material (`DefaultLib.Material10`), so assignments are right in every version.
+
+* A shader object starts with an `MFDS1010` chunk with its program id (`Softimage.material-phong.1.0`), then its
+  parameters. The parameters are numbered per stream; `TLShell/Shader Definitions` gives their names. That stream was
+  only found in scenes of 9.0 and later, so older shaders are not identified.
+* After the parameters, a table marks the connected inputs, followed by one reference
+  `06 b0 ff ff ff ff <handle cnum> <class u16>` per input to the connected shader or image clip.
+* The ports of a material (surface, volume, shadow, ...) are parameters without a value.
+
+## Cameras and lights
+
+The settings are parameters of the primitive, identified by GUID (`native_scn/camlight.py`): field of view and whether it
+is vertical, projection, orthographic height, clipping planes and aspect of a camera; type (0 point, 1 infinite,
+2 spot) and cone angle of a light.
+
+Colour, intensity, shadow and spread of a light belong to its light shader (class `6495c5c1`). They are only decoded
+for `Softimage.soft_light`, which was found in scenes of 9.0 and later. Older lights, among them all 788 in the
+sampled Half-Life 2 scenes, use a shader of class `7e5bfb91`; they are imported white, with the default intensity.
+
 ## Visibility
 
 The visibility property (class `11ebe301-a20c-11d0-8478-00a024c7919c`) holds boolean parameters;
@@ -191,9 +237,9 @@ key count x { f64 time (seconds), f64 value, f64 value (repeated), f64 left hand
 ```
 
 Key interpolation: 1 constant, 2 linear, 3 cubic. Handles are absolute (slopes on both sides of a key
-agree). Times are seconds; in the HL2 scenes they are whole frames at **29.97 fps** (NTSC, XSI's default
-then), e.g. 0.46713 s = frame 14. The importer picks the frame rate that puts all key times closest to
-whole frames (29.97, 30, 25, 24, 60, ...).
+agree). Times are seconds, e.g. 0.46713 s = frame 14 at 29.97 fps (NTSC). The importer picks the frame rate that
+puts the key times closest to whole frames (29.97, 30, 25, 24, 60, ...). The HL2 scenes use 30 as well as 29.97, and
+many have keys between frames, which makes the choice uncertain (see [unknowns.md](unknowns.md)).
 
 Expressions (class `12723eb2-7ddb-11d0-a57f-00a0c91412de`) carry their text in a string parameter
 (`ValveBiped.HandControlPosL.kine.local.roty = 0.0`); they are stored on the objects, not evaluated.

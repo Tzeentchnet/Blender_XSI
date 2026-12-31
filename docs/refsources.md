@@ -1,8 +1,8 @@
 # Public sample files
 
-The Half-Life 2 archive only contains dotXSI 3.0 and native scenes of XSI 3.x. These public files were used to test
-the other versions. They belong to their projects and are **not** part of this repository. The contents listed
-are what the importer reads from them.
+The Half-Life 2 archive only contains dotXSI 3.0 and native scenes of XSI 3.01 to 5.0 (few after 4.0). These public
+files were used to test the other versions. They belong to their projects and are **not** part of this repository. The
+contents listed are what the importer reads from them.
 
 ## dotXSI 1.x
 
@@ -62,9 +62,9 @@ examples.
 | File | Contents |
 | --- | --- |
 | `XSIGame/Data/Project/Scenes/Samurai.scn` | Saved by XSI 4.2: frozen skinned mesh, skeleton in another model, IK chains, 42 F-curves; the deformers follow the rig by pose constraints |
-| `XSIGame/Data/Project/Scenes/Player.scn` | Saved by XSI 5.0: the character of `player.xsi`, two rigs, lights and a camera; its skinning is not decoded |
+| `XSIGame/Data/Project/Scenes/Player.scn` | Saved by XSI 5.0: the character of `player.xsi`, two rigs, lights and a camera; its skinning and UVs are not decoded |
 | `CustomICENodes/Data/Project/Scenes/CustomGoalDeformer.scn` | Saved by Softimage 8.0: live primitive, 3 F-curves |
 | `CustomICENodes/Data/Project/Scenes/BBoxGenerator.scn` | Saved by Softimage 8.0: live primitive with an ICE tree |
-| `CustomICENodes/Data/Project/Scenes/GridWalker.scn` | Point cloud (imported as an empty) |
-| `RealtimeShaders/Data/Project/Scenes/SimpleHWShader.scn` | Live primitive, hardware shader |
-| `RealtimeShaders/Data/Project/Scenes/SimpleShader_CGFX.scn` | Frozen mesh, CgFX shader |
+| `CustomICENodes/Data/Project/Scenes/GridWalker.scn` | Saved by Softimage 8.0: point cloud (imported as an empty) |
+| `RealtimeShaders/Data/Project/Scenes/SimpleHWShader.scn` | Saved by Softimage 9.1: live primitive, hardware shader |
+| `RealtimeShaders/Data/Project/Scenes/SimpleShader_CGFX.scn` | Saved by Softimage 9.0: frozen mesh, CgFX shader |
