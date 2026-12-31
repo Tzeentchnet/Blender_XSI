@@ -39,11 +39,15 @@ class CompoundFile:
             with open(path_or_bytes, "rb") as f:
                 self.data = f.read()
         d = self.data
+        if len(d) < 512:
+            raise CFBError("truncated compound file header")
         if d[:8] != SIGNATURE:
             raise CFBError("not a compound file")
         (self.minor, self.major, bom, sshift, mshift) = struct.unpack_from("<HHHHH", d, 24)
         if bom != 0xFFFE:
             raise CFBError("bad byte order mark")
+        if not (6 <= sshift <= 16) or not (1 <= mshift <= sshift):
+            raise CFBError("invalid sector shift")
         self.ssize = 1 << sshift
         self.msize = 1 << mshift
         (n_dir, n_fat, dir_start, _tx, self.cutoff, mfat_start, n_mfat, difat_start, n_difat) = \
@@ -53,20 +57,29 @@ class CompoundFile:
         per = self.ssize // 4
         s, guard = difat_start, 0
         while s not in (ENDOFCHAIN, FREESECT) and guard <= n_difat:
-            vals = struct.unpack_from("<%dI" % per, d, self._off(s))
+            off = self._off(s)
+            if off < 0 or off + self.ssize > len(d):
+                raise CFBError("corrupt DIFAT sector %d" % s)
+            vals = struct.unpack_from("<%dI" % per, d, off)
             fat_secs.extend(vals[:-1])
             s = vals[-1]
             guard += 1
         fat_secs = [x for x in fat_secs if x not in (FREESECT, ENDOFCHAIN)][:n_fat]
         fat = []
         for fs in fat_secs:
-            fat.extend(struct.unpack_from("<%dI" % per, d, self._off(fs)))
+            off = self._off(fs)
+            if off < 0 or off + self.ssize > len(d):
+                raise CFBError("corrupt FAT sector %d" % fs)
+            fat.extend(struct.unpack_from("<%dI" % per, d, off))
         self.fat = fat
         # MiniFAT
         mfat = []
         if n_mfat and mfat_start not in (ENDOFCHAIN, FREESECT):
             for sec in self._chain(mfat_start):
-                mfat.extend(struct.unpack_from("<%dI" % per, d, self._off(sec)))
+                off = self._off(sec)
+                if off < 0 or off + self.ssize > len(d):
+                    raise CFBError("corrupt MiniFAT sector %d" % sec)
+                mfat.extend(struct.unpack_from("<%dI" % per, d, off))
         self.mfat = mfat
         # Directory
         raw = b"".join(self._sector(s) for s in self._chain(dir_start))
@@ -84,12 +97,14 @@ class CompoundFile:
             e.size = size & 0xFFFFFFFF if self.major == 3 else size
             e.path, e.children = (), []
             self.entries.append(e)
+        if not self.entries:
+            raise CFBError("empty directory")
         root = self.entries[0]
         if root.type != ROOT:
             raise CFBError("first directory entry is not the root")
         self.ministream = self._read_regular(root.start, root.size)
         self._by_path = {}
-        self._walk(root, ())
+        self._walk(root, (), {root.sid})
 
     # -- sectors ---------------------------------------------------------------------------------
     def _off(self, sec):
@@ -97,6 +112,8 @@ class CompoundFile:
 
     def _sector(self, sec):
         o = self._off(sec)
+        if o < 0 or o >= len(self.data):
+            raise CFBError("sector %d out of bounds" % sec)
         return self.data[o:o + self.ssize]
 
     def _chain(self, start, table=None):
@@ -135,13 +152,16 @@ class CompoundFile:
             cur = self.entries[cur].right
         return out
 
-    def _walk(self, entry, path):
+    def _walk(self, entry, path, seen=None):
+        if seen is None:
+            seen = set()
         for e in self._siblings(entry.child):
             e.path = path + (e.name,)
             entry.children.append(e)
             self._by_path["/".join(e.path)] = e
-            if e.type == STORAGE:
-                self._walk(e, e.path)
+            if e.type == STORAGE and e.sid not in seen:
+                seen.add(e.sid)
+                self._walk(e, e.path, seen)
 
     # -- public ----------------------------------------------------------------------------------
     def streams(self):

@@ -166,25 +166,86 @@ def project_folder(scene_path):
         cur = parent
 
 
-def resolve_image(paths, scene_path):
+def _find_bounded(root, basename, max_depth=4):
+    if not os.path.isdir(root):
+        return None
+    root_depth = len(os.path.abspath(root).split(os.sep))
+    target = basename.casefold()
+    for current, directories, files in os.walk(root):
+        depth = len(os.path.abspath(current).split(os.sep)) - root_depth
+        if depth >= max_depth:
+            directories[:] = []
+        for name in files:
+            if name.casefold() == target:
+                return os.path.abspath(os.path.join(current, name))
+    return None
+
+
+def resolve_image(paths, scene_path, search=False, _cache=None):
     """(existing file or None, the path to show when missing). Stored paths first: `[Project Path]` and
     relative paths are taken from the project; a missing file is also looked for in <project>/Pictures."""
     proj = project_folder(scene_path)
+    scene_dir = os.path.dirname(os.path.abspath(scene_path))
     tried = []
     for p in paths:
-        q = re.sub(r"(?i)\[project path\]", lambda _m: proj, p)
+        q = re.sub(r"(?i)\[project path\][\\/]*", lambda _m: proj + os.sep, p)
+        q = q.replace("\\", os.sep)
         if "$" in q or ("[" in q and "]" in q):
             tried.append(p)
             continue
-        if not os.path.isabs(q):
-            q = os.path.join(proj, q)
-        tried.append(q)
-        if os.path.isfile(q):
-            return q, q
+        is_win_abs = bool(re.match(r"^[A-Za-z]:[\\/]", p))
+        if os.path.isabs(q):
+            tried.append(q)
+            if os.path.isfile(q):
+                return q, q
+        elif is_win_abs:
+            tried.append(p)
+            if os.path.isfile(q):
+                return q, q
+            rel = re.sub(r"^[A-Za-z]:[\\/]*", "", q).lstrip(os.sep)
+            for base in (proj, scene_dir):
+                candidate = os.path.join(base, rel)
+                if os.path.isfile(candidate):
+                    return candidate, candidate
+        else:
+            for base in (proj, scene_dir):
+                candidate = os.path.join(base, q)
+                if base == proj:
+                    tried.append(candidate)
+                if os.path.isfile(candidate):
+                    return candidate, candidate
     for p in paths:
-        q = os.path.join(proj, "Pictures", re.split(r"[\\/]", p)[-1])
-        if os.path.isfile(q):
-            return q, q
+        basename = re.split(r"[\\/]", p)[-1]
+        if not basename:
+            continue
+        for base in (os.path.join(proj, "Pictures"), os.path.join(scene_dir, "Pictures"), scene_dir, proj):
+            q = os.path.join(base, basename)
+            if os.path.isfile(q):
+                return q, q
+    if search:
+        search_roots = []
+        for root in (os.path.join(proj, "Pictures"), proj, scene_dir):
+            if root not in search_roots:
+                search_roots.append(root)
+        for p in paths:
+            basename = re.split(r"[\\/]", p)[-1]
+            if not basename:
+                continue
+            cache_key = basename.casefold()
+            if _cache is not None and cache_key in _cache:
+                cached = _cache[cache_key]
+                if cached:
+                    return cached, cached
+                continue
+            found = None
+            for root in search_roots:
+                found = _find_bounded(root, basename, max_depth=4)
+                if found:
+                    break
+            if _cache is not None:
+                _cache[cache_key] = found
+            if found:
+                return found, found
     return None, (tried[0] if tried else "")
 
 
@@ -211,9 +272,12 @@ def _connected_nodes(shader, seen=None):
 
 
 class Builder:
-    def __init__(self, sc, report):
+    def __init__(self, sc, report, import_textures=True, search_textures=False):
         self.sc = sc
         self.report = report
+        self.import_textures = import_textures
+        self.search_textures = search_textures
+        self._image_cache = {}
         self.made = {}             # material key -> bpy material
         self.tree_notes = 0        # materials with render tree nodes not converted
         self.uv_of = {}            # material key -> UV map name wanted by its image node
@@ -224,7 +288,8 @@ class Builder:
         lib, _, name = key.partition(".")
         mat = bpy.data.materials.new(name or key)
         mat["si_library"] = lib
-        mat.use_nodes = True
+        if mat.node_tree is None:
+            mat.use_nodes = True
         nt = mat.node_tree
         for n in list(nt.nodes):
             nt.nodes.remove(n)
@@ -258,7 +323,8 @@ class Builder:
                 for k, v in principled_values(fam, surf.params).items():
                     _set(bsdf, k, v)
                 mat.diffuse_color = tuple(bsdf.inputs["Base Color"].default_value)
-                self._image(mat, bsdf, surf, fam, notes)
+                if self.import_textures:
+                    self._image(mat, bsdf, surf, fam, notes)
             elif surf is not None:
                 notes.append("surface shader %s not supported" % surf.progid)
                 self.report({'WARNING'}, "Material %s: surface shader %s is not supported (imported as a plain "
@@ -289,13 +355,27 @@ class Builder:
         nt = mat.node_tree
         tex = nt.nodes.new("ShaderNodeTexImage")
         tex.location = (-400, 0)
-        nt.links.new(tex.outputs["Color"], bsdf.inputs["Base Color"])
         name, paths = (None, [])
         if img_shader.clip is not None:
             name, paths = scn_materials.clip_paths(self.sc.cfb, img_shader.clip)
-        found, shown = resolve_image(paths, self.sc.path)
+        found, shown = resolve_image(
+            paths,
+            self.sc.path,
+            search=self.search_textures,
+            _cache=self._image_cache,
+        )
         if found:
-            tex.image = bpy.data.images.load(found, check_existing=True)
+            from .blender_scene import load_blender_image
+            try:
+                tex.image = load_blender_image(found)
+                nt.links.new(tex.outputs["Color"], bsdf.inputs["Base Color"])
+            except RuntimeError as exc:
+                img = bpy.data.images.new(name or "missing", 8, 8)
+                img.source = 'FILE'
+                img.filepath = found
+                tex.image = img
+                notes.append("image file unreadable: %s (%s)" % (found, exc))
+                self.report({'WARNING'}, "Material %s: image file unreadable: %s (%s)" % (mat.name, found, exc))
         else:
             img = bpy.data.images.new(name or "missing", 8, 8)
             img.source = 'FILE'
@@ -343,17 +423,18 @@ def add_uvs(so, ob):
         me.uv_layers.active_index = 0
 
 
-def apply(sc, made, report):
+def apply(sc, made, report, import_materials=True, import_textures=True, search_textures=False):
     """Materials, UVs and image textures for the objects just built (made: {id(SceneObject): bpy object})."""
     rep = report or (lambda kind, msg: None)
-    b = Builder(sc, rep)
+    b = Builder(sc, rep, import_textures=import_textures, search_textures=search_textures)
     for so in sc.objects:
         ob = made.get(id(so))
         if ob is None or so.kind != "polymsh":
             continue
         add_uvs(so, ob)
-        b.assign(so, ob)
-    if b.tree_notes:
+        if import_materials:
+            b.assign(so, ob)
+    if import_materials and b.tree_notes:
         rep({'WARNING'}, "%d material(s) have render tree nodes that were not converted (see each material's "
                          "si_import_notes)" % b.tree_notes)
     return b.made

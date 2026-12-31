@@ -75,13 +75,15 @@ def value(d, p, vt):
         return cnum(d, p)
     if base in (VT_LPWSTR, VT_BSTR):
         n, p = cnum(d, p)
+        if p + 2 * n > len(d):
+            raise Lost("truncated string at %d" % p)
         return d[p:p + 2 * n].decode("utf-16-le", "replace"), p + 2 * n
     if base == VT_UNKNOWN:  # embedded COM object: CLSID + persisted chunk + 06-sized block
         q = p + 16
         if not TAG.match(d, q):
             raise Lost("VT_UNKNOWN without chunk at %d" % p)
         q += 12 + struct.unpack_from("<I", d, q + 8)[0]
-        if d[q] == 6:
+        if q < len(d) and d[q] == 6:
             q += 5 + struct.unpack_from("<I", d, q + 1)[0]
         return ("com", str(uuid.UUID(bytes_le=d[p:p + 16]))), q
     raise Lost("vartype %04x at %d" % (vt, p))
@@ -286,6 +288,8 @@ def read_classdefs(d, refs_by_pos):
     import bisect
     for m in CLASSDEF.finditer(d):
         p = m.start() + 4  # the TOP chunk
+        if p + 36 > len(d):
+            continue
         size = struct.unpack_from("<I", d, p + 8)[0]
         clsid = str(uuid.UUID(bytes_le=d[p + 12:p + 28]))
         q = p + 28 + 8
@@ -295,7 +299,7 @@ def read_classdefs(d, refs_by_pos):
                 n = struct.unpack_from("<I", d, q)[0]
                 names.append(d[q + 4:q + 4 + 2 * n].decode("utf-16-le"))
                 q += 4 + 2 * n
-        except (struct.error, UnicodeDecodeError):
+        except (struct.error, UnicodeDecodeError, ValueError):
             continue
         i = bisect.bisect_left(positions, m.start()) - 1
         if i >= 0 and m.start() - positions[i] <= 16:

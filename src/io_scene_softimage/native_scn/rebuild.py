@@ -15,6 +15,8 @@ def primitive_mesh(gen):
     kind, p = gen["type"], gen["params"]
     if kind == "grid":
         u, v = p.get("subdivu", 8), p.get("subdivv", 8)
+        if u < 1 or v < 1:
+            return None
         lu, lv = p.get("ulength", 8.0), p.get("vlength", 8.0)
         pts = [(-lu / 2 + lu * i / u, 0.0, -lv / 2 + lv * j / v) for i in range(u + 1) for j in range(v + 1)]
         polys = [[i * (v + 1) + j, i * (v + 1) + j + 1, (i + 1) * (v + 1) + j + 1, (i + 1) * (v + 1) + j]
@@ -36,12 +38,16 @@ def _sphere(p):
     bottom triangle, the quads, the top triangle."""
     r = p.get("radius", 4.0)
     u, v = p.get("subdivu", 8), p.get("subdivv", 8)
+    if u < 1 or v < 1:
+        return None
     su, eu = p.get("startuangle", 0.0), p.get("enduangle", 360.0)
     sv, ev = p.get("startvangle", 0.0), p.get("endvangle", 180.0)
     full_u = abs((eu - su) - 360.0) < 1e-9
     bottom, top = sv == 0.0, ev == 180.0
     rings = [math.radians(sv + (ev - sv) * k / v) for k in range(v + 1)]
     rings = rings[1 if bottom else 0:v if top else v + 1]
+    if not rings:
+        return None
     ncols = u if full_u else u + 1
     pts, poles = [], {}
     if bottom:

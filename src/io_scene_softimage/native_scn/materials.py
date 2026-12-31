@@ -30,6 +30,36 @@ CLS_LIBRARY = "61782e14-9177-412e-bf9b-2b44b9a668dd"
 CLS_COMPOUND = "b42f2cc7-4fa7-44b7-96d7-026e634988a0"   # render tree compound: exposed parameters, inner nodes
 COMPOUND = "XSIRTCOMPOUND"                              # Softimage's ProgID for compounds
 SHADER_CHUNK = b"MFDS1010"   # "SDFM" byte-reversed
+CLS_LEGACY_PHONG = "67120bbe-c98c-11d1-9723-00a0243e3672"
+CLS_LEGACY_LAMBERT = "8fac63aa-e392-11d1-804c-00a0c906835d"
+CLS_LEGACY_IMAGE = "1c500b61-023c-11d3-8c03-00a0243e3672"
+LEGACY_PROGIDS = {
+    CLS_LEGACY_PHONG: "Softimage.material-phong.1.0",
+    CLS_LEGACY_LAMBERT: "Softimage.material-lambert.1.0",
+    CLS_LEGACY_IMAGE: "Softimage.txt2d-image-explicit.1.0",
+}
+P_RGBA_R = "8c80deda-1064-11d3-b0b7-00a0c982a112"
+P_RGBA_G = "8c80dedb-1064-11d3-b0b7-00a0c982a112"
+P_RGBA_B = "8c80dedc-1064-11d3-b0b7-00a0c982a112"
+P_RGBA_A = "8c80ded9-1064-11d3-b0b7-00a0c982a112"
+LEGACY_PHONG_PORTS = {
+    "64e4ffa0-cc1b-11d2-8bf3-00a0243e3672": "ambient",
+    "64e99530-cc1b-11d2-8bf3-00a0243e3672": "diffuse",
+    "64efb1f0-cc1b-11d2-8bf3-00a0243e3672": "specular",
+    "64fbeb70-cc1b-11d2-8bf3-00a0243e3672": "shiny",
+    "65020830-cc1b-11d2-8bf3-00a0243e3672": "transparency",
+    "650824f0-cc1b-11d2-8bf3-00a0243e3672": "index_of_refraction",
+    "6512d740-cc1b-11d2-8bf3-00a0243e3672": "reflectivity",
+    "072c1742-94cc-11d4-86a9-00e08100004b": "incandescence",
+}
+LEGACY_LAMBERT_PORTS = {
+    "63f208d0-cc1b-11d2-8bf3-00a0243e3672": "ambient",
+    "63f9acc0-cc1b-11d2-8bf3-00a0243e3672": "diffuse",
+    "63ffc980-cc1b-11d2-8bf3-00a0243e3672": "transparency",
+    "64109890-cc1b-11d2-8bf3-00a0243e3672": "reflectivity",
+    "072c1736-94cc-11d4-86a9-00e08100004b": "incandescence",
+}
+LEGACY_PORT_NAMES = {**LEGACY_PHONG_PORTS, **LEGACY_LAMBERT_PORTS}
 # Material port definitions, in Softimage's parameter order.
 PORTS = {
     "d7f221a0-58f4-11d0-8552-00a02417d029": "surface",
@@ -109,15 +139,17 @@ _INTS = (records.VT_I2, records.VT_I4, records.VT_I1, records.VT_INT)
 
 
 def _value(d, p, vt):
-    """records.value, plus negative compact integers (`af` = -1): tags A / B / 9 / 8 mirror F / E / D / C and
-    hold the value in two's complement of their width (4, 12, 20, 28 bits)."""
-    if (vt & 0x0FFF) in _INTS and (d[p] >> 4) in _SIGNED:
+    """records.value, plus negative compact integers (`af` = -1) and raw single-byte VT_UI1."""
+    base = vt & 0x0FFF
+    if base in _INTS and (d[p] >> 4) in _SIGNED:
         n = _SIGNED[d[p] >> 4]
         v = d[p] & 0xF
         for i in range(n):
             v |= d[p + 1 + i] << (4 + 8 * i)
         return v - (1 << (4 + 8 * n)), p + 1 + n
-    if (vt & 0x0FFF) == records.VT_UNKNOWN and not records.TAG.match(d, p + 16):
+    if base == records.VT_UI1 and (d[p] >> 4) not in (0xF, 0xE, 0xD, 0xC):
+        return d[p], p + 1
+    if base == records.VT_UNKNOWN and not records.TAG.match(d, p + 16):
         # embedded COM object (e.g. a curve): CLSID, then one sized block `<marker> <u32 size>`
         q = p + 16
         return ("com", str(uuid.UUID(bytes_le=d[p:q]))), q + 5 + struct.unpack_from("<I", d, q + 1)[0]
@@ -240,26 +272,118 @@ def _connections(ctx, q, end):
     return out
 
 
-def read(cf):
-    """Materials of an open .scn (cfb.CompoundFile): {"<Library>.<Name>": Material}, plus {handle: Shader}."""
-    if not cf.exists("TLShell/Sources"):
-        return {}, {}
+def _sources_scan(cf):
+    cached = getattr(cf, "_sources_cache", None)
+    if cached is not None:
+        return cached
     d = cf.read("TLShell/Sources")
     guids = records.guid_table(cf.read("TLShell/Sources_GUIDS")) if cf.exists("TLShell/Sources_GUIDS") else {}
+    om = records.detect_markers(d)["object"]
+    objs = records._scan_objects(d, 12, len(d), None, [], om, records._obj_re(om))
+    objs.sort(key=lambda o: o.start)          # shader parameter indices are numbered in stream order
+    by_handle = {o.handle: o for o in objs}
+    cf._sources_cache = (d, guids, objs, by_handle)
+    return cf._sources_cache
+
+
+def _read_rgba_subobject(d, guids, sub):
+    """Extract an RGBA colour dict from an older Softimage material parameter sub-object."""
+    sb, sz = _param_block(d, sub.body, sub.end)
+    if sb is None:
+        return None
+    ctx = _Ctx(d, guids, {})
+    try:
+        _p, generic, _q = _read_list(ctx, sb + 5, sb + 5 + sz)
+    except (records.Lost, IndexError, struct.error):
+        return None
+    r = generic.get(P_RGBA_R)
+    g = generic.get(P_RGBA_G)
+    b = generic.get(P_RGBA_B)
+    a = generic.get(P_RGBA_A, 0.0)
+    if not all(isinstance(c, (int, float)) and not isinstance(c, bool) for c in (r, g, b)):
+        return None
+    return {
+        "red": float(r),
+        "green": float(g),
+        "blue": float(b),
+        "alpha": float(a) if isinstance(a, (int, float)) and not isinstance(a, bool) else 0.0,
+    }
+
+
+def _read_legacy_shader(ctx, by_handle, o, kind):
+    """Decode an older built-in Phong/Lambert/Image shader that lacks MFDS1010."""
+    d, guids = ctx.d, ctx.guids
+    s = Shader(o.handle, LEGACY_PROGIDS[kind])
+    if kind == CLS_LEGACY_IMAGE:
+        strs = _strings(d, o.body, o.end)
+        s.name = strs[0] if strs else "Image"
+        for text in strs:
+            if text != "Image":
+                s.params["tspace_id"] = text
+                break
+        for m in _REF.finditer(d, o.body, o.end):
+            h, _ = records.cnum(d, m.end())
+            target = by_handle.get(h)
+            if target is not None and guids.get(target.pbase) == CLS_CLIP:
+                s.clip = h
+                break
+        s._conns = []
+        return s
+
+    port_map = LEGACY_PHONG_PORTS if kind == CLS_LEGACY_PHONG else LEGACY_LAMBERT_PORTS
+    start, size = _param_block(d, o.body, o.end)
+    conns = []
+    if start is not None:
+        blk_end = start + 5 + size
+        s.name = _name(d, start + 5, blk_end, guids)
+        try:
+            _p, generic, q = _read_list(ctx, start + 5, blk_end)
+            if generic.get(P_NAME):
+                s.name = generic.get(P_NAME)
+            for gid, val in generic.items():
+                pname = port_map.get(gid)
+                if pname and isinstance(val, (int, float)) and not isinstance(val, bool):
+                    s.params[pname] = float(val)
+            conns = _connections(ctx, q, blk_end)
+        except (records.Lost, IndexError, struct.error):
+            idx = d.find(b"\x01\x01", start + 5, blk_end)
+            if idx >= 0:
+                conns = _connections(ctx, idx, blk_end)
+    for m in _REF.finditer(d, o.body, o.end):
+        h, _ = records.cnum(d, m.end())
+        sub = by_handle.get(h)
+        if sub is None:
+            continue
+        pname = port_map.get(guids.get(sub.pbase))
+        if not pname:
+            continue
+        rgba = _read_rgba_subobject(d, guids, sub)
+        if rgba is not None:
+            s.params.setdefault(pname, rgba)
+    s.params.setdefault("diffuse_inuse", True)
+    s.params.setdefault("specular_inuse", kind == CLS_LEGACY_PHONG)
+    trans = s.params.get("transparency")
+    if isinstance(trans, dict) and max(trans.get("red", 0.0), trans.get("green", 0.0), trans.get("blue", 0.0)) > 0.0:
+        s.params.setdefault("refract_inuse", True)
+    refl = s.params.get("reflectivity")
+    if isinstance(refl, dict) and max(refl.get("red", 0.0), refl.get("green", 0.0), refl.get("blue", 0.0)) > 0.0:
+        s.params.setdefault("reflect_inuse", True)
+    s._conns = conns
+    return s
+
+
+def read(cf):
+    """Materials of an open .scn (cfb.CompoundFile): {"<Library>.<Name>": Material}, plus {handle: Shader}."""
+    read.warnings = []
+    if not cf.exists("TLShell/Sources"):
+        return {}, {}
+    d, guids, objs, by_handle = _sources_scan(cf)
     names = definition_names(cf.read("TLShell/Shader Definitions")) if cf.exists("TLShell/Shader Definitions") else {}
     ctx = _Ctx(d, guids, names)
     warnings = []
-    if not names:
-        warnings.append("materials: this scene has no shader definitions (saved by an old Softimage version); "
-                        "shaders are not identified")
-    markers = records.detect_markers(d)
-    om = markers["object"]
-    objs = records._scan_objects(d, 12, len(d), None, [], om, records._obj_re(om))
-    objs.sort(key=lambda o: o.start)          # shader parameter indices are numbered in stream order
-    shaders, mats, by_handle = {}, [], {}
+    shaders, mats = {}, []
     lib_of = {}                               # material handle -> library name (a library lists its materials)
     for o in objs:
-        by_handle[o.handle] = o
         kind = guids.get(o.pbase)
         p = o.body
         progid = None
@@ -269,6 +393,9 @@ def read(cf):
             p += 17 + 2 * n
         elif kind == CLS_COMPOUND:
             progid = COMPOUND
+        elif kind in LEGACY_PROGIDS:
+            shaders[o.handle] = _read_legacy_shader(ctx, by_handle, o, kind)
+            continue
         elif kind not in (CLS_LIBRARY, CLS_MATERIAL):
             continue                              # image clips, sources, ...: not needed here
         start, size = _param_block(d, p, o.end)
@@ -312,9 +439,12 @@ def read(cf):
                     s.params[k] = vals[0]
             s._conns = conns
             shaders[o.handle] = s
+    if not names and not shaders and mats:
+        warnings.append("materials: this scene has no shader definitions (saved by an old Softimage version); "
+                        "shaders are not identified")
     for s in shaders.values():
         for g, h in s._conns:
-            pname = names.get(g)
+            pname = names.get(g) or LEGACY_PORT_NAMES.get(g)
             src = shaders.get(h)
             if pname is None:
                 continue
@@ -334,6 +464,9 @@ def read(cf):
         out.setdefault(m.key, m)
     read.warnings = warnings
     return out, shaders
+
+
+read.warnings = []
 
 
 # ---------------------------------------------------------------- assignment ----------------------------
@@ -541,10 +674,9 @@ def _u32_strings(d, lo, hi):
 def clip_paths(cf, handle):
     """File paths of the image clip `handle` (TLShell/Sources): (clip name, [paths: as stored first, then as
     resolved by Softimage when it saved]). (None, []) when not found."""
-    d = cf.read("TLShell/Sources")
-    guids = records.guid_table(cf.read("TLShell/Sources_GUIDS")) if cf.exists("TLShell/Sources_GUIDS") else {}
-    om = records.detect_markers(d)["object"]
-    objs = {o.handle: o for o in records._scan_objects(d, 12, len(d), None, [], om, records._obj_re(om))}
+    if not cf.exists("TLShell/Sources"):
+        return None, []
+    d, guids, _objs, objs = _sources_scan(cf)
     clip = objs.get(handle)
     if clip is None:
         return None, []

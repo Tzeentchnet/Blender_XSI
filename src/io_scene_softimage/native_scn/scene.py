@@ -175,6 +175,7 @@ GENERATOR_PARAMS = {
 }
 
 P_NAME = "2b91c031-677a-11d1-b0cf-00a024c79287"
+P_BONE_LENGTH = "729aeaff-7655-11d2-8418-00a0c961747d"
 
 
 def _g(prefix, *lows):
@@ -199,6 +200,23 @@ KINE_LOCAL = {
     "quat": ("0629428c" + _L, "0629428d" + _L, "0629428e" + _L, "0629428f" + _L),  # w x y z
     "scl": ("06294290" + _L, "06294291" + _L, "06294292" + _L),
 }
+KINE_NEUTRAL = {
+    "pos": (
+        "b0a3c9b1-c0b9-403c-b39b-1167f2b460d3",
+        "da6dc516-d8ab-4031-bab5-f965c5791f21",
+        "6f362c04-2e76-467c-9b64-a62bdcf45ba5",
+    ),
+    "rot": (
+        "444daafd-f0c5-4292-96cf-bdf6c229c6ab",
+        "00697e00-ca11-4969-8e84-0f8134ac9f83",
+        "497f6019-5910-4d37-9796-2882f3916062",
+    ),
+    "scl": (
+        "614a1ded-2d80-46ae-92e0-fa162f27076b",
+        "4e567deb-bcaf-44b4-a0e6-40e14caa9a74",
+        "9df4d1be-7119-4946-9529-37a787205ea6",
+    ),
+}
 
 
 class Transform:
@@ -221,6 +239,7 @@ class SceneObject:
         self.parent = None
         self.children = []
         self.local = Transform()
+        self.neutral = Transform()
         self.glob = Transform()
         self.primitive = None     # records.Obj of the primitive
         self.mesh = None          # mesh.Mesh for frozen polygon meshes, when decoded
@@ -235,6 +254,10 @@ class SceneObject:
         self.light = None
         self.handle = None
         self.model = None         # owning model's SceneObject (None = Scene_Root)
+        self.bone_length = None
+        self.fcurves = []
+        self.envelope = None
+        self.pose_constraint = None
 
     @property
     def full_name(self):
@@ -265,8 +288,9 @@ class Scene:
         self._models_by_storage = {}
         for storage in self._model_storages():
             self._read_model(storage)
-        from . import materials
+        from . import envelope, materials
         materials.attach(self)
+        envelope.attach(self)
 
     def _model_storages(self):
         out = []
@@ -285,12 +309,14 @@ class Scene:
             "st": st,
             "name": inv.get(P_NAME),
             "kine_local": {k: [inv.get(g) for g in gs] for k, gs in KINE_LOCAL.items()},
+            "kine_neutral": {k: [inv.get(g) for g in gs] for k, gs in KINE_NEUTRAL.items()},
             "kine_global": {k: [inv.get(g) for g in gs] for k, gs in KINE_GLOBAL.items()},
         }
         made = {}
         for o in st.objects:
             if self._kind(st, o) == "x3d":
-                so = SceneObject(o.params.get(ctx["name"], "?"))
+                raw_name = o.params.get(ctx["name"])
+                so = SceneObject(str(raw_name) if raw_name is not None else "?")
                 so.handle = o.handle
                 made[o.handle] = so
         for o in st.objects:
@@ -304,8 +330,9 @@ class Scene:
                 k = self._kind(st, ref)
                 if k == "x3d" and h in made:
                     child = made[h]
-                    child.parent = so
-                    so.children.append(child)
+                    if child is not so and child.parent is None and not self._is_ancestor(child, so):
+                        child.parent = so
+                        so.children.append(child)
                 elif k == "body":
                     self._read_body(ctx, ref, so)
         model = self._model_object(storage, st, ctx, made)
@@ -328,7 +355,8 @@ class Scene:
         Returns None for Scene_Root (top-level objects stay roots)."""
         if "/Scene.Models/" not in storage:
             return None
-        so = SceneObject(st.root_params.get(ctx["name"], storage.rsplit("/", 1)[-1]))
+        raw_name = st.root_params.get(ctx["name"])
+        so = SceneObject(str(raw_name) if raw_name is not None else storage.rsplit("/", 1)[-1])
         so.kind = "model"
         so.handle = None
         referenced = {h for o in st.objects for h, _c, _p in o.refs}
@@ -344,6 +372,15 @@ class Scene:
             so.model = parent
         self._models_by_storage[storage] = so
         return so
+
+    @staticmethod
+    def _is_ancestor(ancestor, node):
+        cur = node.parent
+        while cur is not None:
+            if cur is ancestor:
+                return True
+            cur = cur.parent
+        return False
 
     @staticmethod
     def _kind(st, o):
@@ -383,8 +420,17 @@ class Scene:
                     ks = self._kind(st, state)
                     if ks == "kine_local":
                         self._fill(state, so.local, ctx["kine_local"])
+                        self._fill(state, so.neutral, ctx["kine_neutral"])
+                        so.neutral.quat = [0.0, 0.0, 0.0, 0.0]
+                        from . import fcurve
+                        so.fcurves = fcurve.read_kine_local_fcurves(st, state)
                     elif ks == "kine_global":
                         self._fill(state, so.glob, ctx["kine_global"])
+        if so.kind == "bone" and so.primitive is not None:
+            for pid, val in so.primitive.params.items():
+                if st.guid(pid) == P_BONE_LENGTH and isinstance(val, (int, float)) and not isinstance(val, bool):
+                    so.bone_length = float(val)
+                    break
         if so.kind in ("camera", "light") and so.primitive is not None:
             from . import camlight
             if so.kind == "camera":
@@ -445,7 +491,14 @@ class Scene:
         p = state.params
         for key, idl in ids.items():
             cur = getattr(tr, key)
-            setattr(tr, key, [p.get(i, cur[n]) if i is not None else cur[n] for n, i in enumerate(idl)])
+            values = []
+            for n, i in enumerate(idl):
+                val = p.get(i) if i is not None else None
+                if isinstance(val, (int, float)) and not isinstance(val, bool):
+                    values.append(float(val))
+                else:
+                    values.append(cur[n])
+            setattr(tr, key, values)
 
     def find(self, name):
         for o in self.objects:

@@ -18,7 +18,105 @@ import itertools
 import re
 import struct
 
-from .records import Lost, cnum
+from .records import Lost, cdouble, cnum
+
+
+_SIGNED_TAG = {0xA: 0, 0xB: 1, 0x9: 2, 0x8: 3}
+
+
+def _scnum(d, p):
+    """Signed compact int: unsigned tags F/E/D/C plus two's-complement negative tags A/B/9/8."""
+    b = d[p]
+    hi4 = b >> 4
+    if hi4 in _SIGNED_TAG:
+        n = _SIGNED_TAG[hi4]
+        v = b & 0xF
+        for i in range(n):
+            v |= d[p + 1 + i] << (4 + 8 * i)
+        return v - (1 << (4 + 8 * n)), p + 1 + n
+    return cnum(d, p)
+
+
+def _read_cnum_flag_array(d, p, hi):
+    """Older frozen mesh array: <rng cnum> <n cnum> <extra cnum> followed by n * (<val scnum> <u8 flag>)."""
+    rng, q = cnum(d, p)
+    n, q = cnum(d, q)
+    extra, q = cnum(d, q)
+    if n < 0 or q > hi:
+        raise Lost("invalid cnum flag array")
+    vals = []
+    flags = []
+    for _ in range(n):
+        v, q = _scnum(d, q)
+        if q >= hi:
+            raise Lost("truncated cnum flag array")
+        vals.append(v)
+        flags.append(d[q])
+        q += 1
+    return rng, n, extra, vals, flags, q
+
+
+def _read_legacy_polymsh(d, lo, hi, q, npts, nedges1, npolys, nnodes):
+    """Decode older Softimage frozen polymsh blobs using direct cnum/cdouble streams."""
+    if q + 5 > hi:
+        return None
+    try:
+        sz = struct.unpack_from("<I", d, q + 1)[0]
+        p = q + 5 + sz
+        if p > hi:
+            return None
+
+        rng1, n1, _ex1, indices, _fl1, p = _read_cnum_flag_array(d, p, hi)
+        if rng1 != npts or n1 != nnodes:
+            return None
+
+        rng2, q2 = cnum(d, p)
+        _cap, q2 = cnum(d, q2)
+        _stride, q2 = cnum(d, q2)
+        if rng2 != npts:
+            return None
+        points = []
+        cur = q2
+        for _ in range(npts):
+            x, cur = cdouble(d, cur)
+            y, cur = cdouble(d, cur)
+            z, cur = cdouble(d, cur)
+            points.append((x, y, z))
+
+        rng3, n3, _ex3, ep0, ef0, p = _read_cnum_flag_array(d, cur, hi)
+        rng4, n4, _ex4, ep1, ef1, p = _read_cnum_flag_array(d, p, hi)
+        if rng3 != npolys or n3 != nedges1 or rng4 != npolys or n4 != nedges1:
+            return None
+        ep0_u = [npolys if x < 0 else x for x in ep0]
+        ep1_u = [npolys if x < 0 else x for x in ep1]
+
+        rng5, q5 = cnum(d, p)
+        n5, q5 = cnum(d, q5)
+        max_deg, q5 = cnum(d, q5)
+        if rng5 != nnodes or n5 != npolys or max_deg < 3:
+            return None
+        for _ in range(max_deg - 2):
+            _dc, q5 = cnum(d, q5)
+
+        polygons = []
+        for _ in range(npolys):
+            deg, q5 = cnum(d, q5)
+            if deg < 3:
+                return None
+            poly = []
+            for _ in range(deg):
+                ni, q5 = cnum(d, q5)
+                if ni < 0 or ni >= len(indices):
+                    return None
+                poly.append(indices[ni])
+            polygons.append(poly)
+    except (Lost, IndexError, struct.error):
+        return None
+
+    ok = _edges_agree(polygons, [ep0_u, ep1_u], [ef0, ef1], npolys)
+    if ok is None and nedges1:
+        ok = _edge_count(polygons, npts) == nedges1 - 1
+    return Mesh(points, polygons, (npts, nedges1, npolys, nnodes), ok)
 
 
 class MeshError(Exception):
@@ -127,6 +225,7 @@ def read_polymsh(d, obj):
         nnodes, q = cnum(d, q)
     except (Lost, IndexError) as e:
         raise MeshError("bad geometry header: %s" % e)
+    header_end = q
     indices = starts = points = None
     edge_polys = []   # edge -> polygon arrays (two: one per side), range = polygons, length = edges + 1
     edge_sides = []   # for each of them: the edge's index inside that polygon (from the packed array before it)
@@ -165,6 +264,9 @@ def read_polymsh(d, obj):
         if indices is not None and starts is not None and points is not None:
             break
     if indices is None or points is None:
+        legacy = _read_legacy_polymsh(d, lo, hi, header_end, npts, _nedges1, npolys, nnodes)
+        if legacy is not None:
+            return legacy
         raise MeshError("arrays not found (points=%s indices=%s)" % (points is not None, indices is not None))
     sizes = _polygon_sizes(edge_polys, npolys, nnodes)
     if sizes is None:
@@ -188,8 +290,12 @@ def read_polymsh(d, obj):
             slots = chains.get(i)
             if slots is None:
                 raise MeshError("node chain of polygon %d not found" % i)
+            if any(s >= len(indices) for s in slots):
+                raise MeshError("node chain of polygon %d out of range" % i)
             polygons.append([indices[s] for s in slots])
         else:
+            if starts[i] + sizes[i] > len(indices):
+                raise MeshError("polygon %d out of range" % i)
             polygons.append(indices[starts[i]:starts[i] + sizes[i]])
     ok = _edges_agree(polygons, edge_polys, edge_sides, npolys)
     if ok is None and _nedges1:
@@ -227,6 +333,8 @@ def _edges_agree(polygons, edge_polys, edge_sides, npolys):
         return None
     (e0, e1), (k0, k1) = edge_polys, edge_sides
     for e in range(1, len(e0)):
+        if e >= len(k0) or e >= len(k1):
+            return None
         a, b = e0[e], e1[e]
         if a >= npolys or b >= npolys:
             continue
@@ -327,6 +435,8 @@ def _edge_count(polygons, _npts=None):
     (Kept to C-level loops: meshes can have millions of nodes.)"""
     a, b = [], []
     for poly in polygons:
+        if not poly:
+            continue
         a += poly
         b += poly[1:]
         b.append(poly[0])

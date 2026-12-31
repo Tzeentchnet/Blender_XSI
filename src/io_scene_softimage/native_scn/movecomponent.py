@@ -123,6 +123,8 @@ def _inverse(m):
     a = [row[:3] for row in m[:3]]
     det = (a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1]) - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0])
            + a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]))
+    if abs(det) < 1e-12:
+        return None
     inv = [[(a[(j + 1) % 3][(i + 1) % 3] * a[(j + 2) % 3][(i + 2) % 3]
              - a[(j + 1) % 3][(i + 2) % 3] * a[(j + 2) % 3][(i + 1) % 3]) / det for j in range(3)] for i in range(3)]
     t = [-sum(inv[i][k] * m[k][3] for k in range(3)) for i in range(3)]
@@ -141,8 +143,13 @@ def apply_moves(points, moves):
     for mv in moves:
         if mv.component != "pnt":
             return None
-        m = _mul(_matrix(*mv.move), _inverse(_matrix(*mv.ref)))
+        inv = _inverse(_matrix(*mv.ref))
+        if inv is None:
+            return None
+        m = _mul(_matrix(*mv.move), inv)
         for i in mv.elements:
+            if i < 0 or i >= len(pts):
+                return None
             x, y, z = pts[i]
             pts[i] = [m[r][0] * x + m[r][1] * y + m[r][2] * z + m[r][3] for r in range(3)]
     return [tuple(p) for p in pts]
