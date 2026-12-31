@@ -11,7 +11,7 @@ from bpy.props import BoolProperty, StringProperty
 from bpy_extras.io_utils import ImportHelper
 
 from . import blender_scene, dotxsi, native_import
-from .native_scn import scene as native_scene
+from .native_scn import cfb, mesh as native_mesh, records, scene as native_scene
 
 
 class SOFTIMAGE_OT_import(bpy.types.Operator, ImportHelper):
@@ -44,7 +44,12 @@ class SOFTIMAGE_OT_import(bpy.types.Operator, ImportHelper):
     )
     import_animation: BoolProperty(
         name="Transform Animation",
-        description="Import supported dotXSI transform F-curves",
+        description="Import supported Softimage transform F-curves",
+        default=True,
+    )
+    import_armatures: BoolProperty(
+        name="Reconstruct Armatures",
+        description="Build Blender armatures from Softimage bone and skeleton hierarchies",
         default=True,
     )
     use_collection: BoolProperty(
@@ -64,6 +69,7 @@ class SOFTIMAGE_OT_import(bpy.types.Operator, ImportHelper):
         search.enabled = self.import_textures
         search.prop(self, "search_textures")
         layout.prop(self, "import_animation")
+        layout.prop(self, "import_armatures")
 
     def execute(self, context):
         extension = Path(self.filepath).suffix.casefold()
@@ -79,6 +85,7 @@ class SOFTIMAGE_OT_import(bpy.types.Operator, ImportHelper):
                     import_textures=self.import_textures,
                     search_textures=self.search_textures,
                     import_animation=self.import_animation,
+                    import_armatures=self.import_armatures,
                     use_collection=self.use_collection,
                     report=self.report,
                 )
@@ -91,6 +98,11 @@ class SOFTIMAGE_OT_import(bpy.types.Operator, ImportHelper):
                     parsed,
                     self.report,
                     use_collection=self.use_collection,
+                    import_materials=self.import_materials,
+                    import_textures=self.import_textures,
+                    search_textures=self.search_textures,
+                    import_animation=self.import_animation,
+                    import_armatures=self.import_armatures,
                 )
             else:
                 self.report(
@@ -98,7 +110,14 @@ class SOFTIMAGE_OT_import(bpy.types.Operator, ImportHelper):
                     f"Unsupported Softimage file extension: {extension or '(none)'}",
                 )
                 return {"CANCELLED"}
-        except (OSError, dotxsi.DotXSIError, ValueError) as error:
+        except (
+            OSError,
+            dotxsi.DotXSIError,
+            ValueError,
+            cfb.CFBError,
+            records.Lost,
+            native_mesh.MeshError,
+        ) as error:
             self.report({"ERROR"}, f"Cannot import {Path(self.filepath).name}: {error}")
             return {"CANCELLED"}
         except Exception as error:
@@ -112,6 +131,22 @@ class SOFTIMAGE_OT_import(bpy.types.Operator, ImportHelper):
         return {"FINISHED"}
 
 
+class SOFTIMAGE_FH_import(bpy.types.FileHandler):
+    bl_idname = "SOFTIMAGE_FH_import"
+    bl_label = "Softimage"
+    bl_import_operator = SOFTIMAGE_OT_import.bl_idname
+    bl_file_extensions = ".xsi;.scn;.emdl"
+
+    @classmethod
+    def poll_drop(cls, context):
+        return (
+            context.region is not None
+            and context.region.type == "WINDOW"
+            and context.area is not None
+            and context.area.type in {"VIEW_3D", "OUTLINER"}
+        )
+
+
 def _menu_import(self, _context):
     self.layout.operator(
         SOFTIMAGE_OT_import.bl_idname,
@@ -119,7 +154,7 @@ def _menu_import(self, _context):
     )
 
 
-CLASSES = (SOFTIMAGE_OT_import,)
+CLASSES = (SOFTIMAGE_OT_import, SOFTIMAGE_FH_import)
 
 
 def register():

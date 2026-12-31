@@ -13,11 +13,20 @@ Vec4 = tuple[float, float, float, float]
 
 
 @dataclass
+class PolymatricksOp:
+    kind: str
+    name: str
+    values: tuple[float, ...]
+
+
+@dataclass
 class Transform:
     position: Vec3 = (0.0, 0.0, 0.0)
     rotation: Vec3 = (0.0, 0.0, 0.0)
     scale: Vec3 = (1.0, 1.0, 1.0)
     rotation_order: str = "XYZ"
+    matrix: tuple[float, ...] | None = None
+    polymatricks: list[PolymatricksOp] = field(default_factory=list)
 
 
 @dataclass
@@ -26,6 +35,8 @@ class AnimationCurve:
     channel: str
     interpolation: str
     keys: list[tuple[float, ...]]
+    action: str = ""
+    extrapolation: str = ""
 
 
 @dataclass
@@ -40,6 +51,9 @@ class Material:
     emission: Vec3 = (0.0, 0.0, 0.0)
     emission_strength: float = 0.0
     image: str | None = None
+    uv_map: str | None = None
+    normal_image: str | None = None
+    specular_image: str | None = None
     parameters: dict[str, object] = field(default_factory=dict)
 
 
@@ -58,6 +72,7 @@ class Mesh:
 class Camera:
     projection: str = "PERSP"
     field_of_view: float = 50.0
+    fov_type: str = "HORIZONTAL"
     near: float = 0.1
     far: float = 1000.0
     ortho_height: float = 10.0
