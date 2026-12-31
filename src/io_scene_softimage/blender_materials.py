@@ -166,7 +166,7 @@ class MaterialBuilder:
         if uv_name:
             uv = nodes.new("ShaderNodeUVMap")
             uv.location = (-950, y - 100)
-            uv.uv_map = uv_name
+            uv.uv_map = uv_name[:63]
             vector = uv.outputs["UV"]
         transform = _uv_transform(layer)
         if transform is not None:
@@ -197,7 +197,7 @@ class MaterialBuilder:
         node = material.node_tree.nodes.new("ShaderNodeNormalMap")
         node.location = (-50, -700)
         if layer.uv_set:
-            node.uv_map = layer.uv_set
+            node.uv_map = layer.uv_set[:63]
         material.node_tree.links.new(texture.outputs["Color"], node.inputs["Color"])
         material.node_tree.links.new(node.outputs["Normal"], bsdf.inputs["Normal"])
 

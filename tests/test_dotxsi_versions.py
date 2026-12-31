@@ -188,6 +188,37 @@ class GameExportTests(unittest.TestCase):
             back = plan.bone_rest[id(node)] @ np.linalg.inv(plan.pose_right[id(node)])
             np.testing.assert_allclose(back, skeleton.world_matrix(node, conv), atol=1e-9)
 
+    def _uv_scene(self, wanted: str, *names: str):
+        """A mesh for each comma-separated list of UV sets, all with a material that asks for the set `wanted`."""
+        text = (self.HEAD + 'SI_MaterialLibrary Lib { 1, XSI_Material Skin { 1, "surface","Phong", '
+                'XSI_Shader Phong { "Softimage.material-phong.1", 1, 1, 1, "diffuse","Image","SHADER", }\n'
+                'XSI_Shader Image { "Softimage.txt2d-image-explicit.1", 1, 2, 0, "tex","skin_pic","IMAGE", '
+                f'"tspace_id","STRING","{wanted}", }} }} }}\n')
+        for number, sets in enumerate(names):
+            arrays = "".join(f'3, "TEX_COORD_UV{n}", "{name}", {n},0, {n},1, {n},2,\n'
+                             for n, name in enumerate(sets.split(",")))
+            attributes = "|".join(f"TEX_COORD_UV{n}" for n in range(len(sets.split(","))))
+            text += (f"SI_Model MDL-M{number} {{ SI_Mesh MSH-M{number} {{ SI_Shape SHP-M{number} {{ "
+                     f'{1 + len(sets.split(","))}, "ORDERED", 3, "POSITION", 0,0,0, 1,0,0, 0,1,0,\n{arrays} }}\n'
+                     f'SI_TriangleList {{ 1, "{attributes}", "Skin", 0,1,2, {"0,1,2," * len(sets.split(","))} }} }} }}\n')
+        return dotxsi.loads(text)
+
+    def test_materials_find_their_uv_set(self):
+        scene = self._uv_scene("Decals", "Skin,Decals", "Decals")
+        self.assertEqual([list(obj.mesh.uv_layers) for obj in scene.objects], [["Skin", "Decals"], ["Decals"]])
+        self.assertEqual(scene.objects[0].mesh.uv_layers["Decals"][:, 0].tolist(), [1, 1, 1])
+        self.assertEqual(scene.materials["Skin"].textures[0].uv_set, "Decals")
+        self.assertEqual(scene.warnings, [])
+
+    def test_uv_set_that_a_mesh_does_not_have(self):
+        # The first set of every mesh is right for both, so the material must not ask for one by name.
+        scene = self._uv_scene("Decals", "Skin", "Decals")
+        self.assertIsNone(scene.materials["Skin"].textures[0].uv_set)
+        self.assertEqual(scene.warnings, [])
+        scene = self._uv_scene("Decals", "Skin", "Skin,Decals")
+        self.assertEqual(scene.materials["Skin"].textures[0].uv_set, "Decals")
+        self.assertIn("no UV set 'Decals'", scene.warnings[0])
+
     @staticmethod
     def _roles(shaders: str, port: str) -> dict[str, str]:
         scene = dotxsi.loads(GameExportTests.HEAD + "SI_MaterialLibrary Lib { 1, XSI_Material Skin { 1, "

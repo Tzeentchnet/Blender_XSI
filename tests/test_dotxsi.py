@@ -39,7 +39,7 @@ class DotXSITests(unittest.TestCase):
         self.assertEqual(mesh.polygons, [[0, 1, 2, 3]])
         self.assertEqual(len(mesh.corner_normals), 4)
         self.assertEqual(
-            mesh.uv_layers["UV0"].tolist(), [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]
+            mesh.uv_layers["Texture_Projection"].tolist(), [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]
         )
         self.assertEqual(len(mesh.color_layers["COLOR"]), 4)
         self.assertEqual(mesh.face_materials, ["DefaultLib.Red"])

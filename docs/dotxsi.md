@@ -123,6 +123,10 @@ import (two lists in `models/Combine_Advisor/Advisor.XSI` reference 8 points pas
 Blender would reject (repeated consecutive vertices, duplicate faces) are removed before the per-corner
 data is written, so normals and UVs stay aligned.
 
+A UV set is named after its projection (`"TEX_COORD_UV1", "Texture_Projection1"`), because that is the name
+materials use (`tspace_id`). When a mesh lacks the set its material asks for, the material uses the first set of
+every mesh, or a warning is given if that would be wrong for another mesh.
+
 dotXSI 5.0+ (`XSI_Mesh`) names its attribute lists, so a mesh can have several UV sets with any name.
 `XSI_VertexList` may put a table of attribute indices between the polygons and the lists, and
 `XSI_PolygonList` writes, for each polygon, its size and then for each corner the vertex and one index per

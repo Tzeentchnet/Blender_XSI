@@ -218,6 +218,7 @@ class _Converter:
                 self.unknown[template] += 1
         scene.link_parents()
         self._apply_inherited_materials()
+        self._check_uv_sets()
         self._assign_curves()
         self._assign_shape_animation()
         self._assign_envelopes()
@@ -664,6 +665,29 @@ class _Converter:
         branch = obj.material if propagation == "BRANCH" else inherited
         for child in obj.children:
             self._propagate_material(child, branch)
+
+    def _check_uv_sets(self) -> None:
+        """Texture layers keep the name of their UV set only when the meshes need it. A mesh without a set of
+        that name would show a single texel; without a name every mesh uses its first set."""
+        materials = NameIndex(self.scene.materials.items())
+        users: dict[int, list[Mesh]] = defaultdict(list)
+        for obj in self.scene.walk():
+            if obj.mesh is not None and obj.mesh.uv_layers:
+                for name in set(obj.mesh.material_names or [obj.material or ""]):
+                    for material in materials.find_all(name)[:1]:
+                        users[id(material)].append(obj.mesh)
+        for material in self.scene.materials.values():
+            for layer in material.textures:
+                meshes = users[id(material)]
+                if not layer.uv_set or all(layer.uv_set in mesh.uv_layers for mesh in meshes):
+                    continue
+                if all(layer.uv_set not in list(mesh.uv_layers)[1:] for mesh in meshes):
+                    layer.uv_set = None
+                else:
+                    self.scene.warnings.append(
+                        f"Material {short_name(material.name)}: some of its meshes have no UV set {layer.uv_set!r}; "
+                        "their texture is wrong."
+                    )
 
     # .................................................................. meshes
     def _read_mesh(self, element: Element, owner: SceneObject) -> Mesh:
@@ -1456,10 +1480,10 @@ class _MeshBuilder:
             elif ":" in key:
                 mesh.uv_layers[key.partition(":")[2] or "UVMap"] = data[:, :2]
             else:
-                projection = self.uv_names.get(key)
-                name = re.sub(r"^TEX_COORD_?", "", key, flags=re.IGNORECASE)
-                if name.upper() == "UV" and projection:
-                    name = projection
+                # Materials refer to a UV set by its projection name.
+                name = self.uv_names.get(key)
+                if not name or name in mesh.uv_layers:
+                    name = re.sub(r"^TEX_COORD_?", "", key, flags=re.IGNORECASE)
                 mesh.uv_layers[name or "UVMap"] = data
 
 
@@ -1495,6 +1519,9 @@ def _shader_values(shader: Element) -> list[tuple[str, str, object]]:
         name, middle, last = values[index:index + 3]
         if not isinstance(name, str):
             index += 1
+        elif last == "SHADER" and middle not in {"", "STRING"}:
+            out.append((name, "SHADER", middle))   # the connected shader may be called "Image" or "Color"
+            index += 3
         elif isinstance(middle, str) and middle.upper() in _PARAM_TYPES:
             out.append((name, middle.upper(), last))
             index += 3

@@ -205,6 +205,25 @@ class ImportTests(unittest.TestCase):
             self.assertIsNotNone(image(socket).packed_file)      # Blender cannot read .pic files again
             self.assertEqual(image(socket).colorspace_settings.name, "sRGB" if name == "surface" else "Non-Color")
 
+    def test_colors_where_the_alpha_channel_is_zero(self):
+        # Games keep masks in the alpha channel. It must not turn the colours black.
+        (self.folder / "skin.pic").write_bytes(
+            test_pic_image.pic(2, 2, [(8, 0, 0xE0), (8, 0, 0x10)], (bytes((255, 0, 0)) * 2 + bytes(2)) * 2))
+        (self.folder / "skin.tga").write_bytes(
+            bytes((0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 2, 0, 32, 8)) + bytes((0, 0, 255, 0)) * 4)
+        for name in ("skin.pic", "skin.tga"):
+            with self.subTest(name):
+                bpy.ops.wm.read_factory_settings(use_empty=True)
+                self.load(HEAD + 'SI_MaterialLibrary Lib { 1, SI_Material Skin { 1,1,1,1, 50, 0,0,0, 0,0,0, 2, 0,0,0, '
+                          f'SI_Texture2D T {{ "{name}", 3, 2,2, 0,1, 0,1, 0, 1,1, 0,0, 1,1, 0,0, '
+                          "1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1, 1, 1, 0.75, 1, 0,0,0, 0, 0,0, } } }\n"
+                          + model("Box", srt("Box") + PLANK.replace('"", "", 8', '"", "Skin", 8')))
+                bpy.ops.wm.save_as_mainfile(filepath=str(self.folder / "saved.blend"))
+                bpy.ops.wm.open_mainfile(filepath=str(self.folder / "saved.blend"))
+                image = next(image for image in bpy.data.images if image.name.startswith("skin"))
+                self.assertEqual(image.alpha_mode, "CHANNEL_PACKED")
+                self.assertPoints(image.pixels[:4], (1, 0, 0, 0))
+
     def test_several_lights_in_one_model(self):
         light = "SI_Light LGT-%s { 0, 1,1,1, 0,%d,0, }\n"
         self.load(HEAD + model("Rig", srt("Rig") + light % ("a", 1) + light % ("b", 2) + light % ("c", 3)))
