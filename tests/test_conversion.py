@@ -122,6 +122,51 @@ class SkeletonTests(unittest.TestCase):
         plan = skeleton.plan(scene, "AUTO", convert.AxisConversion.from_up_axis("Y"))
         self.assertNotIn(id(root), plan.group_of)
 
+    def _lengths(self, *nodes: SceneObject) -> dict[str, float]:
+        scene = Scene("x.xsi", "0360", "txt", 32)
+        scene.objects = list(nodes)
+        plan = skeleton.plan(scene, "AUTO", convert.AxisConversion.from_up_axis("Y"))
+        return {node.name: round(plan.length[id(node)], 6) for node in plan.all_nodes}
+
+    def test_lengths_of_deformers_listed_without_a_hierarchy(self):
+        def joint(name, position, turn=0.0):
+            return SceneObject(name, bone_role="DEFORMER",
+                               transform=Transform(position=position, rotation=(0.0, 0.0, turn)))
+
+        # The arm lies along X. The end of the finger is bent so far that it points at the shoulder.
+        self.assertEqual(
+            self._lengths(joint("Finger", (5.5, 0.0, 0.0), 90.0), joint("Hand", (5.0, 0.0, 0.0)),
+                          joint("Shoulder", (0.0, 0.0, 0.0)), joint("Elbow", (3.0, 0.0, 0.0)),
+                          joint("Tip", (5.5, 0.4, 0.0), 180.0 + float(np.degrees(np.arctan2(0.4, 5.5))))),
+            {"Shoulder": 3.0, "Elbow": 2.0, "Hand": 0.5, "Finger": 0.4, "Tip": 0.2})
+
+    def test_lengths_in_an_ik_chain(self):
+        def part(name, role, x, *children):
+            node = SceneObject(name, kind="BONE", bone_role=role, transform=Transform(position=(x, 0.0, 0.0)))
+            node.children = list(children)
+            return node
+
+        # The last joint reaches the effector; the root and the effector are points.
+        self.assertEqual(
+            self._lengths(part("Root", "IK_ROOT", 0.0,
+                               part("Upper", "IK_JOINT", 0.0, part("Lower", "IK_JOINT", 4.0)),
+                               part("Effector", "IK_EFFECTOR", 7.0))),
+            {"Root": 0.7, "Upper": 4.0, "Lower": 3.0, "Effector": 0.7})
+
+    def test_lengths_do_not_shrink_along_a_chain(self):
+        # Each spine node points sideways, so no length can be measured.
+        nodes = [SceneObject(f"Spine{n}", bone_role="DEFORMER", transform=Transform(position=(0.0, 1.0, 0.0)))
+                 for n in range(12)]
+        for upper, lower in zip(nodes[1:], nodes):
+            lower.children = [upper]
+        self.assertEqual(set(self._lengths(nodes[0]).values()), {1.0})
+
+    def test_lengths_of_joints_far_apart(self):
+        # No bone may fill the space between unrelated joints.
+        nodes = [SceneObject(name, bone_role="DEFORMER", transform=Transform(position=(x, 0.0, z)))
+                 for name, x, z in (("Door", 0.0, 0.0), ("Lamp", 60.0, 80.0))]
+        self.assertEqual(self._lengths(*nodes), {"Door": 10.0, "Lamp": 10.0})
+
     def test_tiny_bones_keep_a_direction_far_from_the_origin(self):
         # Blender stores bone ends as 32-bit floats: 0.0001 long at 4000 units is no length at all.
         scene = Scene("x.xsi", "0300", "txt", 32)

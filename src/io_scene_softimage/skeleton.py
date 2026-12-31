@@ -194,43 +194,7 @@ def _rest_geometry(result: Plan, group: Group, conv: AxisConversion) -> None:
                 rest = result.rest_arm[id(parent)] @ rest
         result.rest_arm[id(node)] = _invertible(rest)
         posed |= result.rest_arm[id(node)] is not rest
-    # Lengths: explicit joint length, else the projection of the farthest child onto the node's X axis.
-    # Blender derives a bone's direction from its two ends, stored as 32-bit floats: far from the origin, a very
-    # short bone has no direction at all, which breaks everything below it.
-    reach = max(float(np.abs(result.rest_arm[id(node)][:3, 3]).max()) for node in group.nodes)
-    shortest = max(1e-3 * conv.scale, 2e-3 * reach)
-    pending = []
-    for node in group.nodes:
-        frame = result.rest_arm[id(node)]
-        axis = frame[:3, 0]
-        norm = np.linalg.norm(axis)
-        axis = axis / norm if norm > 1e-12 else np.array([1.0, 0.0, 0.0])
-        length = 0.0
-        if node.bone_length and node.bone_length > 0:
-            length = node.bone_length * conv.scale * (norm if norm > 1e-12 else 1.0)
-        else:
-            best = 0.0
-            for child in node.children:
-                if id(child) not in result.rest_arm:
-                    continue
-                offset = result.rest_arm[id(child)][:3, 3] - frame[:3, 3]
-                distance = np.linalg.norm(offset)
-                if distance < 1e-9:
-                    continue
-                projection = float(np.dot(offset, axis))
-                if projection > best and projection > 0.5 * distance:
-                    best = projection
-            length = best
-        if length < shortest:
-            length = 0.0
-            pending.append(node)
-        result.length[id(node)] = length
-    known = [v for v in (result.length[id(n)] for n in group.nodes) if v > 0]
-    default = 0.5 * float(np.median(known)) if known else 1.0 * conv.scale
-    for node in pending:
-        parent = result.bone_parent.get(id(node))
-        parent_length = result.length.get(id(parent), 0.0) if parent is not None else 0.0
-        result.length[id(node)] = max(0.5 * parent_length if parent_length > 0 else default, shortest)
+    _bone_lengths(result, group, conv)
     for node in group.nodes:
         rest = result.rest_arm[id(node)]
         bone = _orthonormal(rest @ R_BONE)
@@ -245,3 +209,90 @@ def _rest_geometry(result: Plan, group: Group, conv: AxisConversion) -> None:
         basis = result.pose_basis(node, conv.transform(convert.local_matrix(node.transform)))
         if not np.allclose(basis, np.eye(4), atol=1e-6):
             result.static_basis[id(node)] = basis
+
+
+def _bone_lengths(result: Plan, group: Group, conv: AxisConversion) -> None:
+    """How long each bone is drawn; poses and skinning do not depend on it.
+
+    1. The joint length stored in the file.
+    2. The projection of the farthest child onto the node's X axis.
+    3. The last joint of an IK chain reaches the chain's effector.
+    4. Deformers listed without a hierarchy still point at the next joint: the nearest one exactly on the axis,
+       unless it is far beyond the joints around the bone (a bent finger may point at the knee).
+    5. Otherwise a guess: the distance to the nearest joint, at most half the length of the bone before it.
+
+    Chain roots, effectors and nodes on top of the joint below them are points, so they stay small. Nothing
+    guessed is longer than a tenth of the skeleton, unless the bone before it is measured.
+    """
+    nodes = group.nodes
+    index = {id(node): i for i, node in enumerate(nodes)}
+    frames = np.array([result.rest_arm[id(node)] for node in nodes])
+    heads = frames[:, :3, 3]
+    norms = np.linalg.norm(frames[:, :3, 0], axis=1)
+    norms[norms <= 1e-12] = 1.0
+    axes = frames[:, :3, 0] / norms[:, None]
+    # Blender derives a bone's direction from its two ends, stored as 32-bit floats: far from the origin, a very
+    # short bone has no direction at all, which breaks everything below it.
+    shortest = max(1e-3 * conv.scale, 2e-3 * float(np.abs(heads).max()))
+    children = [[index[id(child)] for child in node.children if id(child) in index] for node in nodes]
+    before = [index.get(id(result.bone_parent.get(id(node)))) for node in nodes]
+    lengths = np.zeros(len(nodes))
+    nearest = np.zeros(len(nodes))
+    points = np.zeros(len(nodes), dtype=bool)
+    aimed: dict[int, tuple[float, int]] = {}       # joint -> the closest bone that points at it (rule 4)
+    for i, node in enumerate(nodes):
+        offsets = heads - heads[i]
+        distances = np.linalg.norm(offsets, axis=1)
+        along = offsets @ axes[i]
+        apart = distances > shortest
+        nearest[i] = distances[apart].min() if apart.any() else 0.0
+        if node.bone_length and node.bone_length > 0:
+            lengths[i] = node.bone_length * conv.scale * norms[i]
+            continue
+        if node.bone_role in {"IK_ROOT", "IK_EFFECTOR"}:
+            points[i] = True
+            continue
+        below = [j for j in children[i] if apart[j] and along[j] > 0.5 * distances[j]]
+        if below:
+            lengths[i] = along[below].max()
+        elif any(not apart[j] for j in children[i]):
+            points[i] = True
+        elif node.bone_role == "IK_JOINT":
+            effector = _effector(node, index)
+            if effector is not None and apart[effector] and along[effector] > 0.99 * distances[effector]:
+                lengths[i] = along[effector]
+        elif before[i] is None and not children[i]:
+            ahead = np.flatnonzero(apart & (along > 0.999 * distances) & (distances < 5 * nearest[i]))
+            if len(ahead):
+                target = int(ahead[distances[ahead].argmin()])
+                lengths[i] = distances[target]
+                aimed[target] = min(aimed.get(target, (np.inf, i)), (lengths[i], i))
+    for target, (_distance, i) in aimed.items():
+        if before[target] is None:
+            before[target] = i
+    measured = lengths > shortest
+    longest = 0.1 * float(np.linalg.norm(np.ptp(heads, axis=0)))
+    for i, node in enumerate(nodes):
+        length = float(lengths[i])
+        if points[i]:
+            length = min(0.25 * nearest[i], longest) or 0.25 * conv.scale
+        elif not measured[i]:
+            previous = before[i]
+            while previous is not None and points[previous]:
+                previous = before[previous]
+            if previous is not None and measured[previous]:
+                length = min(nearest[i], 0.5 * lengths[previous])
+            else:
+                length = min(nearest[i], longest) or conv.scale
+        result.length[id(node)] = max(float(length), shortest)
+
+
+def _effector(joint: SceneObject, index: dict[int, int]) -> int | None:
+    """The effector of the IK chain a joint belongs to: a child of the chain's root."""
+    node = joint.parent
+    while node is not None and node.bone_role == "IK_JOINT":
+        node = node.parent
+    if node is None or node.bone_role != "IK_ROOT":
+        return None
+    return next((index[id(child)] for child in node.children
+                 if child.bone_role == "IK_EFFECTOR" and id(child) in index), None)
