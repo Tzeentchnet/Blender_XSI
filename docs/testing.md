@@ -100,7 +100,7 @@ Matrices do not show whether a mesh is skinned correctly, so two scripts calcula
 vertex from the file (for skinned meshes with the formula in [native-format.md](native-format.md)) and compared it with
 the evaluated mesh in Blender. "Wrong" means that a vertex is off by more than rounding.
 
-| Meshes | Version 0.3.0 | Now |
+| Meshes | Version 0.3.0 | Version 0.4.0 |
 | --- | --- | --- |
 | dotXSI: 1,756 meshes in 289 files (archive and samples), static pose | 23 wrong, 31 not imported | all correct |
 | Native: 743 skinned meshes in 433 files, stored pose | 302 wrong | 1 wrong |
