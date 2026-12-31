@@ -10,8 +10,8 @@ PYTHONPATH=src python3 -m unittest discover -s tests -v
 | --- | --- |
 | `tests/test_dotxsi.py` | Original fixture: hierarchy, mesh attributes, envelopes, cameras, lights, error messages |
 | `tests/test_dotxsi_templates.py` | 3.0 production templates: `SI_Material` + `SI_Texture2D`, `kine.local` channels, CUBIC tangents, mixer actions, `SI_Angle`, indexed shapes, shape animation, dropped invalid polygons, clusters, custom parameter sets, infinite lights, parser edge cases |
-| `tests/test_dotxsi_versions.py` | The other generations: 1.x frames, 3.5 unnamed blocks, 3.6 game exports (numbered curve targets, world-space base poses, repeated names, several lights), 6.0 Crosswalk (named attribute lists, transform stacks, cameras), texture roles, compressed bodies |
-| `tests/test_conversion.py` | Euler / quaternion / matrix math, component remap = matrix conjugation, transform stacks, name lookup, skeleton planning, image re-rooting, search and its limits, primitives |
+| `tests/test_dotxsi_versions.py` | The other generations: 1.x frames, 3.5 unnamed blocks, 3.6 game exports (numbered curve targets, world-space base poses, repeated names, several lights), 6.0 Crosswalk (named attribute lists, transform stacks, cameras), texture roles, UV set names, compressed bodies |
+| `tests/test_conversion.py` | Euler / quaternion / matrix math, component remap = matrix conjugation, transform stacks, name lookup, skeleton planning, bone lengths, image re-rooting, search and its limits, primitives |
 | `tests/test_native_legacy.py` | XSI 3.x geometry layout (incl. non-minimal compact numbers), F-curve objects, frame-rate detection, envelope runs, bind matrices — on synthetic bytes |
 | `tests/test_native_scn.py` | Whole synthetic scenes: container, references between models, envelopes, center operators, damaged files |
 | `tests/test_pic_image.py` | `.pic` decoding |
@@ -60,7 +60,7 @@ All 429 dotXSI files:
 | Warnings about the data | 2 polygon lists with missing points (Advisor); 176 files with an animated Biped but no skinning data for its mesh; 188 files with references to undefined materials |
 
 Native scenes, every 8th file (813 files) and the 10 `.emdl` models: see the table at the end of this document.
-All 38 samples of [refsources.md](refsources.md) that hold scenes import as well.
+All 39 samples of [refsources.md](refsources.md) that hold scenes import as well.
 
 ### World-matrix verification (`tools/verify_animation.py`)
 
@@ -71,11 +71,11 @@ ignores their own transform.
 
 | File (frames 0, 10, 20) | Node/frame pairs | Worst position error | Worst rotation error |
 | --- | ---: | ---: | ---: |
-| `models/Alyx_XSI/dotXSI/MaxAnims/Walk.xsi` | 213 | 3.1e-5 | 3.4e-6 |
-| `models/Humans/Female/dotXSI/female_01.XSI` | 330 | 1.0e-5 | 2.5e-6 |
-| `models/Barney_XSI/dotXSI/MaxAnims/Run_turn90_right.xsi` | 207 | 9.7e-5 | 2.2e-6 |
-| `player.xsi` (sample) | 168 | 2.0e-5 | 1.2e-5 |
-| `skeleton.xsi` (sample) | 78 | 9.0e-6 | 1.2e-5 |
+| `models/Alyx_XSI/dotXSI/MaxAnims/Walk.xsi` | 213 | 3.5e-5 | 3.5e-6 |
+| `models/Humans/Female/dotXSI/female_01.XSI` | 330 | 1.4e-5 | 3.3e-6 |
+| `models/Barney_XSI/dotXSI/MaxAnims/Run_turn90_right.xsi` | 207 | 9.9e-5 | 2.0e-6 |
+| `player.xsi` (sample) | 168 | 3.1e-6 | 2.2e-6 |
+| `skeleton.xsi` (sample) | 78 | 9.6e-7 | 7.3e-7 |
 | `bone_skeleton.xsi`, `bone_pivot.xsi` (samples, transform stacks) | 48 | 1.0e-6 | 1.5e-7 |
 
 (Units are scene units; the characters are ~70 units tall, so errors are float32 rounding.)

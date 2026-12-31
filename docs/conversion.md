@@ -56,10 +56,15 @@ Geometry:
 * Softimage chains point down local X, Blender bones down local Y, so the bone's rest frame `B` is the
   rotation closest to `N0 R` with `R = Rz(-90°)`. A Blender bone cannot store the scale or mirroring of its
   node; the difference `K = N0^-1 B` is kept and used in the pose.
-* Length: the joint length when given; otherwise the largest projection of a child's offset onto the
-  node's X axis; otherwise half the parent's length (or half the median length). Blender derives a bone's
-  direction from its two ends, stored as 32-bit floats, so no bone is shorter than 1/500 of the skeleton's
-  largest coordinate: a shorter one could lose its direction and turn everything below it.
+* Length, which only affects how a bone is drawn: the joint length when given; otherwise the largest
+  projection of a child's offset onto the node's X axis; for the last joint of an IK chain, the distance to
+  the chain's effector. Game exports list deformers without a hierarchy, but each still points at the next
+  joint, so the nearest joint exactly on the X axis gives the length. Where nothing can be measured, it is the
+  distance to the nearest joint, at most half the length of the bone before it or a tenth of the skeleton.
+  Chain roots, effectors and nodes at the same place as the joint below them are drawn small.
+* Blender derives a bone's direction from its two ends, stored as 32-bit floats, so no bone is shorter than
+  1/500 of the skeleton's largest coordinate: a shorter one could lose its direction and turn everything
+  below it.
 * Meshes, cameras or lights carried by a bone node become objects parented to that bone; bone display
   meshes without UVs or weights are shown as wireframe and hidden from renders. Other nodes below a bone
   are objects parented to the bone with `matrix_parent_inverse = T(0, -length, 0) K^-1`, which cancels
@@ -133,6 +138,9 @@ Image lookup (`images.ImageResolver`), in order:
 Softimage `.pic` images, which Blender cannot open, are decoded by `pic_image` (uncompressed and both
 run-length forms, 8 or 16 bits per channel) and packed into the `.blend` file. The custom property
 `softimage_source_file` keeps their path.
+
+Images are set to *Channel Packed* alpha. Game textures often keep a mask in the alpha channel, and Blender's
+default (*Straight*) shows black wherever that mask is 0.
 
 Missing or unreadable images are created as placeholder images that point at the stored path, so they can be
 relinked in Blender.

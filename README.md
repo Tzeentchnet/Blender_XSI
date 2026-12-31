@@ -10,16 +10,23 @@ Geometry, materials and textures, skeletons (as armatures), skinning, shape anim
 animation are converted. How each piece is read and converted, and what is still unknown, is documented
 in [`docs/`](docs/README.md).
 
-## Example import
+## Example imports
 
-This legacy `Dog.emdl` demonstrates an early BMSH mesh with embedded shader colours, polygon material
-clusters, a skeleton, and rigid envelope assignments imported into Blender 5.2.
+`player.xsi`, a dotXSI 3.6 game character, imported into Blender 5.2: the skinned mesh and its armature, the `Walk`
+clip as an action, and a material with colour, normal and specular `.pic` images.
 
-| Imported model | Posed after import |
+![Blender window with an imported character, its bones, keyframes and material](docs/images/import-window.png)
+
+Skeletal animation follows the file. Frames 1, 8, 15 and 22 of the `walk` clip in `skeleton.xsi`:
+
+![Four frames of a walking character with its bones](docs/images/animated-skeleton.png)
+
+| Native scene: `Samurai.scn`, mesh and skeleton (control rig hidden) | Textured models: `windmill.xsi`, `windmill2.xsi`, `icebergs.xsi` |
 | :---: | :---: |
-| ![Legacy Softimage Dog model imported into Blender](docs/images/legacy-dog-import.png) | ![Legacy Softimage Dog model posed with its imported rig](docs/images/legacy-dog-posed.png) |
+| ![Mesh and skeleton imported from a native Softimage scene](docs/images/native-scene.png) | ![Windmill, barn and icebergs with their textures](docs/images/textured-models.png) |
 
-Model source: [SOFTIMAGE&#124; XSI Tools, Scripts, Plugins, Shaders, Models and much much more.](https://www.edharriss.com/xsi/models/models.htm)
+The models are examples from the [Softimage 2015 SDK](https://github.com/Acewell/Softimage-2015-SDK/tree/main/examples/workgroup/Addons/XSIGame/Data). They are not part of this
+repository; [`docs/refsources.md`](docs/refsources.md) lists all public sample files.
 
 ## Install
 
@@ -76,7 +83,7 @@ polygon-to-material assignments.
 | Frozen polygon meshes | Supported (BMSH and sequential 3.x layouts) | Supported |
 | UV maps | Supported (sample-cluster ordering, partial projections merged) | Supported |
 | Materials and textures | Embedded Lambert / Phong / Cook-Torrance / Constant shaders; 3.x image clips | Render trees (Phong, Blinn, Lambert, Arnold, ...) |
-| Envelopes (skinning), also to another model's skeleton | Supported, bind matrices used as rest pose | Untested (no such scene available) |
+| Envelopes (skinning), also to another model's skeleton | Supported, bind matrices used as rest pose | Not supported in the one XSI 5.0 scene found; later versions untested |
 | Transform F-curves | Supported (frame rate detected, 29.97 for HL2) | Little tested |
 | Live primitives | Rebuilt from generator parameters (stacked operators ignored) | Same |
 | Expressions, constraints, mixer clips, NURBS | Stored as notes / not imported | Same |

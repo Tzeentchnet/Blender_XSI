@@ -15,5 +15,5 @@ data, and record what is still unknown about the formats.
 
 The sample corpus used during development is the Half-Life 2 source archive (`hl2/hl2`): 6,500 native
 scenes saved by Softimage XSI 3.0 - 3.51 and 429 dotXSI 3.0 files written by XSI 2.x - 3.5 and by
-Valve's 3ds Max exporter (MAX2XSI). Paths in these notes are relative to that archive. 38 public samples
+Valve's 3ds Max exporter (MAX2XSI). Paths in these notes are relative to that archive. 39 public samples
 cover dotXSI 1.x, 3.5, 3.6 and 6.0 and later native scenes.

@@ -64,7 +64,9 @@ archive root, `hl2/hl2`). Items are ordered roughly by expected value for the HL
     known meaning.
 19. Of the 757 envelope operators in the test scenes, 14 give no skinning: 5 meshes were edited after they were
     skinned, so the weights are for another number of points (a warning names them); 5 belong to meshes that are not
-    decoded; 4 deform curves. No scene with envelopes saved by a version after 4.2 was available.
+    decoded; 4 deform curves. The only scene with an envelope saved by a version after 4.2 is `Player.scn` (XSI 5.0, see
+    [refsources.md](refsources.md)): its weights are not decoded, and a warning says so. `player.xsi` holds the
+    same character with its weights, so the two can be compared.
 20. **Envelopes over several armatures.** Bones without a common bone parent form several armatures. Blender
     applies one modifier after the other, which is only right for vertices that follow one armature. 4 of the 743
     skinned test meshes have two; the visible case is `Lowidle_to_idle.scn`, where 35 of the crossbow's 2,242
