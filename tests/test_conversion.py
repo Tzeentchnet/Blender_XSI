@@ -6,11 +6,12 @@ from __future__ import annotations
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 
 import numpy as np
 
 from io_scene_softimage import convert, images, primitives, skeleton
-from io_scene_softimage.model import Scene, SceneObject, Transform
+from io_scene_softimage.model import NameIndex, Scene, SceneObject, Transform, TransformOp, nearest
 
 
 class ConvertTests(unittest.TestCase):
@@ -61,6 +62,29 @@ class ConvertTests(unittest.TestCase):
         np.testing.assert_allclose(actual, expected, atol=1e-9)
         np.testing.assert_allclose(conv.points(np.array([[1.0, 2.0, 3.0]])), [[2.0, -6.0, 4.0]])
 
+    def test_transform_steps_apply_from_the_last_to_the_first(self):
+        steps = [TransformOp("TRANSLATE", "move", (3.0, 0.0, 0.0)), TransformOp("ROTATE", "turn", (0.0, 0.0, 1.0, 90.0)),
+                 TransformOp("SCALE", "size", (2.0, 1.0, 1.0))]
+        matrix = convert.local_matrix(Transform(stack=steps))
+        np.testing.assert_allclose(matrix @ [1, 0, 0, 1], [3, 2, 0, 1], atol=1e-12)
+
+
+class NameTests(unittest.TestCase):
+    def test_full_names_first_then_short_names(self):
+        index = NameIndex([("A.Arm", 1), ("B.Arm", 2), ("Leg", 3)])
+        self.assertEqual(index.find_all("b.arm"), [2])
+        self.assertEqual(index.find_all("Arm"), [1, 2])
+        self.assertEqual(index.find("Other.Leg"), 3)
+        self.assertIsNone(index.find("Foot"))
+
+    def test_nearest_shares_the_most_ancestors(self):
+        scene = Scene("x.xsi", "0300", "txt", 32)
+        scene.objects = [SceneObject(model, children=[SceneObject("Arm"), SceneObject("Body")]) for model in "AB"]
+        scene.link_parents()
+        arms = [model.children[0] for model in scene.objects]
+        self.assertIs(nearest(arms, scene.objects[1].children[1]), arms[1])
+        self.assertIsNone(nearest([], arms[0]))
+
 
 class SkeletonTests(unittest.TestCase):
     def _biped(self):
@@ -98,6 +122,20 @@ class SkeletonTests(unittest.TestCase):
         plan = skeleton.plan(scene, "AUTO", convert.AxisConversion.from_up_axis("Y"))
         self.assertNotIn(id(root), plan.group_of)
 
+    def test_tiny_bones_keep_a_direction_far_from_the_origin(self):
+        # Blender stores bone ends as 32-bit floats: 0.0001 long at 4000 units is no length at all.
+        scene = Scene("x.xsi", "0300", "txt", 32)
+        root = SceneObject("Root", bone_role="IK_ROOT", transform=Transform(position=(4000.0, 0.0, 0.0)))
+        joint = SceneObject("Joint", bone_role="IK_JOINT", transform=Transform(position=(1e-4, 0.0, 0.0)))
+        root.children = [joint]
+        scene.objects = [root]
+        plan = skeleton.plan(scene, "AUTO", convert.AxisConversion.from_up_axis("Y"))
+        for node in plan.all_nodes:
+            head = plan.bone_rest[id(node)][:3, 3].astype(np.float32)
+            tail = (plan.bone_rest[id(node)] @ [0, plan.length[id(node)], 0, 1])[:3].astype(np.float32)
+            direction = (tail - head) / np.linalg.norm(tail - head)
+            np.testing.assert_allclose(direction, plan.bone_rest[id(node)][:3, 1], atol=1e-3)
+
 
 class ImageResolverTests(unittest.TestCase):
     def test_reroots_stored_windows_paths_and_searches_by_name(self):
@@ -126,6 +164,33 @@ class ImageResolverTests(unittest.TestCase):
             resolver = images.ImageResolver(scene_dir / "Walk.xsi", search=False)
             found = resolver.resolve("U:\\hl2\\hl2\\materialsrc\\Models\\Alyx\\alyxboot.tga")
             self.assertEqual(found, (source / "alyxboot.bmp").resolve())
+
+    def test_search_starts_at_a_content_folder_below_the_home_folder(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory).resolve()
+            (home / "Pictures").mkdir()                          # the user's own, not the scene's
+            project = home / "Downloads" / "pack"
+            (project / "textures").mkdir(parents=True)
+            scene_dir = project / "scenes_old" / "deep"
+            scene_dir.mkdir(parents=True)
+            with mock.patch.object(Path, "home", return_value=home):
+                self.assertEqual(images.ImageResolver(scene_dir / "a.xsi")._content_root(), project)
+                loose = images.ImageResolver(home / "Downloads" / "a.xsi")
+                self.assertEqual(loose._content_root(), home / "Downloads")
+
+    def test_search_stops_at_the_limit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for number in range(6):
+                (root / "textures" / str(number)).mkdir(parents=True)
+                (root / "textures" / str(number) / f"image{number}.png").write_bytes(b"x")
+            with mock.patch.object(images, "MAX_INDEX_ENTRIES", 9):
+                resolver = images.ImageResolver(root / "a.xsi")
+                self.assertIsNone(resolver.resolve("U:\\x\\image5.png"))
+                self.assertTrue(resolver.search_stopped)
+            resolver = images.ImageResolver(root / "a.xsi")
+            self.assertIsNotNone(resolver.resolve("U:\\x\\image5.png"))
+            self.assertFalse(resolver.search_stopped)
 
     def test_split_stored_path(self):
         self.assertEqual(images.split_stored_path("U:\\a\\b.tga"), ["a", "b.tga"])

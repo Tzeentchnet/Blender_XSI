@@ -11,6 +11,12 @@ A node between two seeds (seed ancestor and seed descendant) is promoted to a bo
 is contiguous. Bones that share the same non-bone parent form one armature, parented to that node's
 object. Rest geometry is computed in armature space (the parent node's frame) from base poses when the
 file has them, otherwise from the stored transforms.
+
+A Blender bone cannot store the scale or mirroring of its node, so the rest bone B is the orthonormal
+frame closest to N0 @ R, where N0 is the node's rest matrix. Poses keep the difference K = N0^-1 @ B:
+a node matrix N is posed as N @ K, so the skinning matrix N @ K @ B^-1 = N @ N0^-1 is exact for every
+node, mirrored or scaled. Relative to a parent bone p that makes the pose channels
+B^-1 @ N0_p @ L @ K, with L the node's local matrix.
 """
 
 from __future__ import annotations
@@ -44,10 +50,16 @@ class Plan:
     group_of: dict[int, Group] = field(default_factory=dict)
     rest_arm: dict[int, np.ndarray] = field(default_factory=dict)
     bone_rest: dict[int, np.ndarray] = field(default_factory=dict)
+    pose_left: dict[int, np.ndarray] = field(default_factory=dict)
+    pose_right: dict[int, np.ndarray] = field(default_factory=dict)
     bone_parent: dict[int, SceneObject] = field(default_factory=dict)
     length: dict[int, float] = field(default_factory=dict)
     static_basis: dict[int, np.ndarray] = field(default_factory=dict)
     all_nodes: list[SceneObject] = field(default_factory=list)
+
+    def pose_basis(self, node: SceneObject, local: np.ndarray) -> np.ndarray:
+        """Pose channels (matrix_basis) of a bone for converted node-local matrices (one or a stack)."""
+        return self.pose_left[id(node)] @ local @ self.pose_right[id(node)]
 
 
 def is_seed(node: SceneObject) -> bool:
@@ -132,7 +144,10 @@ def plan(scene: Scene, mode: str, conv: AxisConversion) -> Plan:
 
 def _orthonormal(matrix: np.ndarray) -> np.ndarray:
     out = matrix.copy()
-    u, _s, vt = np.linalg.svd(matrix[:3, :3])
+    basis = matrix[:3, :3]
+    if np.linalg.det(basis) < 0:
+        basis = basis * (-1.0, 1.0, 1.0)     # undo mirroring without turning the bone (its Y axis) around
+    u, _s, vt = np.linalg.svd(basis)
     rotation = u @ vt
     if np.linalg.det(rotation) < 0:
         u[:, -1] *= -1
@@ -142,20 +157,48 @@ def _orthonormal(matrix: np.ndarray) -> np.ndarray:
     return out
 
 
+def world_matrix(node: SceneObject | None, conv: AxisConversion) -> np.ndarray:
+    """Converted world matrix of a node from the stored (static) transforms."""
+    out = np.eye(4)
+    while node is not None:
+        out = conv.transform(convert.local_matrix(node.transform)) @ out
+        node = node.parent
+    return out
+
+
+def _invertible(matrix: np.ndarray) -> np.ndarray:
+    """The matrix, or its closest rigid frame when a zero scale makes it singular."""
+    lengths = np.linalg.norm(matrix[:3, :3], axis=0)
+    volume = abs(np.linalg.det(matrix[:3, :3]))
+    if lengths.min() > 1e-9 and volume > 1e-9 * lengths.prod():
+        return matrix
+    return _orthonormal(matrix)
+
+
 def _rest_geometry(result: Plan, group: Group, conv: AxisConversion) -> None:
+    to_armature = None
+    posed = any(node.base_pose is not None for node in group.nodes)
     for node in group.nodes:
-        transform = node.base_pose or node.transform
-        local = conv.transform(convert.transform_matrix(
-            transform.position, transform.rotation, transform.scale, transform.rotation_order,
-            transform.quaternion,
-        ))
         parent = node.parent if node.parent is not None and id(node.parent) in result.group_of else None
         if parent is not None and result.group_of[id(parent)] is group:
             result.bone_parent[id(node)] = parent
-            result.rest_arm[id(node)] = result.rest_arm[id(parent)] @ local
         else:
-            result.rest_arm[id(node)] = local
+            parent = None
+        if node.base_pose is not None:     # world space
+            if to_armature is None:
+                to_armature = np.linalg.inv(_invertible(world_matrix(group.parent, conv)))
+            rest = to_armature @ conv.transform(convert.local_matrix(node.base_pose))
+        else:
+            rest = conv.transform(convert.local_matrix(node.transform))
+            if parent is not None:
+                rest = result.rest_arm[id(parent)] @ rest
+        result.rest_arm[id(node)] = _invertible(rest)
+        posed |= result.rest_arm[id(node)] is not rest
     # Lengths: explicit joint length, else the projection of the farthest child onto the node's X axis.
+    # Blender derives a bone's direction from its two ends, stored as 32-bit floats: far from the origin, a very
+    # short bone has no direction at all, which breaks everything below it.
+    reach = max(float(np.abs(result.rest_arm[id(node)][:3, 3]).max()) for node in group.nodes)
+    shortest = max(1e-3 * conv.scale, 2e-3 * reach)
     pending = []
     for node in group.nodes:
         frame = result.rest_arm[id(node)]
@@ -178,29 +221,27 @@ def _rest_geometry(result: Plan, group: Group, conv: AxisConversion) -> None:
                 if projection > best and projection > 0.5 * distance:
                     best = projection
             length = best
-        result.length[id(node)] = length
-        if length <= 0:
+        if length < shortest:
+            length = 0.0
             pending.append(node)
+        result.length[id(node)] = length
     known = [v for v in (result.length[id(n)] for n in group.nodes) if v > 0]
     default = 0.5 * float(np.median(known)) if known else 1.0 * conv.scale
     for node in pending:
         parent = result.bone_parent.get(id(node))
         parent_length = result.length.get(id(parent), 0.0) if parent is not None else 0.0
-        result.length[id(node)] = max(0.5 * parent_length if parent_length > 0 else default, 1e-3 * conv.scale)
+        result.length[id(node)] = max(0.5 * parent_length if parent_length > 0 else default, shortest)
     for node in group.nodes:
-        result.bone_rest[id(node)] = _orthonormal(result.rest_arm[id(node)] @ R_BONE)
-    # Static pose: where the current transform differs from the base pose used as rest.
-    for node in group.nodes:
-        if node.base_pose is None:
-            continue
-        transform = node.transform
-        local = conv.transform(convert.transform_matrix(
-            transform.position, transform.rotation, transform.scale, transform.rotation_order,
-            transform.quaternion,
-        ))
+        rest = result.rest_arm[id(node)]
+        bone = _orthonormal(rest @ R_BONE)
         parent = result.bone_parent.get(id(node))
-        pose = (result.bone_rest[id(parent)] @ R_BONE_INV @ local @ R_BONE) if parent is not None \
-            else local @ R_BONE
-        basis = np.linalg.inv(result.bone_rest[id(node)]) @ pose
+        result.bone_rest[id(node)] = bone
+        result.pose_left[id(node)] = np.linalg.inv(bone) @ (
+            result.rest_arm[id(parent)] if parent is not None else np.eye(4)
+        )
+        result.pose_right[id(node)] = np.linalg.inv(rest) @ bone
+    # Static pose: where the current transform differs from the base pose used as rest.
+    for node in group.nodes if posed else ():
+        basis = result.pose_basis(node, conv.transform(convert.local_matrix(node.transform)))
         if not np.allclose(basis, np.eye(4), atol=1e-6):
             result.static_basis[id(node)] = basis

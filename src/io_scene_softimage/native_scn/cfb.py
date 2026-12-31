@@ -41,32 +41,35 @@ class CompoundFile:
         d = self.data
         if d[:8] != SIGNATURE:
             raise CFBError("not a compound file")
+        if len(d) < 512:
+            raise CFBError("the compound file header is cut short")
         (self.minor, self.major, bom, sshift, mshift) = struct.unpack_from("<HHHHH", d, 24)
         if bom != 0xFFFE:
             raise CFBError("bad byte order mark")
+        if not 7 <= sshift <= 16 or not 2 <= mshift <= sshift:   # [MS-CFB] files use 9 or 12, and 6
+            raise CFBError("bad sector size")
         self.ssize = 1 << sshift
         self.msize = 1 << mshift
         (n_dir, n_fat, dir_start, _tx, self.cutoff, mfat_start, n_mfat, difat_start, n_difat) = \
             struct.unpack_from("<IIIIIIIII", d, 40)
         # FAT sector list: 109 entries in the header, the rest in a DIFAT chain.
         fat_secs = list(struct.unpack_from("<109I", d, 76))
-        per = self.ssize // 4
         s, guard = difat_start, 0
         while s not in (ENDOFCHAIN, FREESECT) and guard <= n_difat:
-            vals = struct.unpack_from("<%dI" % per, d, self._off(s))
+            vals = self._numbers(s)
             fat_secs.extend(vals[:-1])
             s = vals[-1]
             guard += 1
         fat_secs = [x for x in fat_secs if x not in (FREESECT, ENDOFCHAIN)][:n_fat]
         fat = []
         for fs in fat_secs:
-            fat.extend(struct.unpack_from("<%dI" % per, d, self._off(fs)))
+            fat.extend(self._numbers(fs))
         self.fat = fat
         # MiniFAT
         mfat = []
         if n_mfat and mfat_start not in (ENDOFCHAIN, FREESECT):
             for sec in self._chain(mfat_start):
-                mfat.extend(struct.unpack_from("<%dI" % per, d, self._off(sec)))
+                mfat.extend(self._numbers(sec))
         self.mfat = mfat
         # Directory
         raw = b"".join(self._sector(s) for s in self._chain(dir_start))
@@ -84,12 +87,12 @@ class CompoundFile:
             e.size = size & 0xFFFFFFFF if self.major == 3 else size
             e.path, e.children = (), []
             self.entries.append(e)
-        root = self.entries[0]
-        if root.type != ROOT:
+        root = self.entries[0] if self.entries else None
+        if root is None or root.type != ROOT:
             raise CFBError("first directory entry is not the root")
         self.ministream = self._read_regular(root.start, root.size)
         self._by_path = {}
-        self._walk(root, ())
+        self._walk(root)
 
     # -- sectors ---------------------------------------------------------------------------------
     def _off(self, sec):
@@ -97,7 +100,16 @@ class CompoundFile:
 
     def _sector(self, sec):
         o = self._off(sec)
-        return self.data[o:o + self.ssize]
+        if o >= len(self.data):
+            raise CFBError("sector %d is past the end of the file" % sec)
+        return self.data[o:o + self.ssize]      # the last sector of a file may be short
+
+    def _numbers(self, sec):
+        """A sector of the FAT, DIFAT or MiniFAT."""
+        raw = self._sector(sec)
+        if len(raw) < self.ssize:
+            raise CFBError("sector %d is cut short" % sec)
+        return struct.unpack("<%dI" % (self.ssize // 4), raw)
 
     def _chain(self, start, table=None):
         table = self.fat if table is None else table
@@ -135,13 +147,21 @@ class CompoundFile:
             cur = self.entries[cur].right
         return out
 
-    def _walk(self, entry, path):
-        for e in self._siblings(entry.child):
-            e.path = path + (e.name,)
-            entry.children.append(e)
-            self._by_path["/".join(e.path)] = e
-            if e.type == STORAGE:
-                self._walk(e, e.path)
+    def _walk(self, root):
+        """Give every entry its path. Each entry belongs to one storage; a damaged tree that reaches an
+        entry again keeps the first path."""
+        pending, seen = [root], {root.sid}
+        while pending:
+            entry = pending.pop()
+            for e in self._siblings(entry.child):
+                if e.sid in seen:
+                    continue
+                seen.add(e.sid)
+                e.path = entry.path + (e.name,)
+                entry.children.append(e)
+                self._by_path["/".join(e.path)] = e
+                if e.type == STORAGE:
+                    pending.append(e)
 
     # -- public ----------------------------------------------------------------------------------
     def streams(self):

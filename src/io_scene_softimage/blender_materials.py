@@ -7,6 +7,7 @@ from typing import Callable
 
 import bpy
 
+from . import blender_images
 from .images import ImageResolver
 from .model import Material, Scene, TextureLayer
 
@@ -31,17 +32,17 @@ def load_image(resolver: ImageResolver, stored: str, report: Report, owner: str,
     """The image for a stored path; a placeholder image pointing at the stored path when missing."""
     found = resolver.resolve(stored)
     if found is not None:
-        return bpy.data.images.load(str(found), check_existing=True)
+        try:
+            return blender_images.load(found)
+        except (OSError, RuntimeError, ValueError) as error:
+            notes.append(f"image could not be read: {found}")
+            report({"WARNING"}, f"Material {owner}: cannot read {found}: {error}")
+            return blender_images.placeholder(str(found))
     shown = resolver.display_path(stored)
-    name = shown.replace("\\", "/").rsplit("/", 1)[-1] or "missing"
-    image = bpy.data.images.get(name)
-    if image is None or image.filepath != shown:
-        image = bpy.data.images.new(name, 8, 8)
-        image.source = "FILE"
-        image.filepath = shown
     notes.append(f"image file missing: {shown}")
-    report({"WARNING"}, f"Material {owner}: image file not found: {stored}")
-    return image
+    report({"WARNING"}, f"Material {owner}: image file not found: {stored}"
+                        + (" (the image search stopped at its size limit)" if resolver.search_stopped else ""))
+    return blender_images.placeholder(shown)
 
 
 class MaterialBuilder:
@@ -79,7 +80,6 @@ class MaterialBuilder:
     # .................................................................. node tree
     def _build(self, source: Material) -> bpy.types.Material:
         material = bpy.data.materials.new(source.name.rsplit(".", 1)[-1] or source.name)
-        material.use_nodes = True
         tree = material.node_tree
         nodes, links = tree.nodes, tree.links
         nodes.clear()
@@ -117,9 +117,20 @@ class MaterialBuilder:
             attribute.location = (-300, 200)
             links.new(attribute.outputs["Color"], color_socket)
         if self.import_textures and source.textures:
-            self._texture(material, source, source.textures[0], color_socket, bsdf, notes)
-            if len(source.textures) > 1:
-                notes.append(f"{len(source.textures) - 1} additional texture layer(s) not connected")
+            used = []
+            for role, connect in (("DIFFUSE", self._diffuse), ("SPECULAR", self._specular),
+                                  ("NORMAL", self._normal), ("BUMP", self._bump)):
+                layer = next((layer for layer in source.textures if layer.role == role), None)
+                if role == "BUMP" and any(layer.role == "NORMAL" for layer in used):
+                    layer = None
+                if layer is None or (role != "DIFFUSE" and source.shading_model == "CONSTANT"):
+                    continue
+                connect(material, source, layer, color_socket, bsdf, notes)
+                used.append(layer)
+            left = [layer for layer in source.textures if not any(layer is other for other in used)]
+            if left:
+                names = ", ".join(self.scene.images.get(layer.image, layer.image) for layer in left)
+                notes.append(f"{len(left)} additional texture layer(s) not connected: {names}")
         if source.alpha < 1.0:
             material.surface_render_method = "BLENDED"
         material["softimage_shader"] = source.shader
@@ -131,15 +142,19 @@ class MaterialBuilder:
             material["softimage_import_notes"] = "; ".join(notes)
         return material
 
-    def _texture(self, material, source: Material, layer: TextureLayer, color_socket, bsdf,
-                 notes: list[str]) -> None:
+    def _image_node(self, material, layer: TextureLayer, notes: list[str], y: float = 0.0,
+                    data: bool = False):
+        """An image texture node with its UV map and mapping. `data` marks images that hold values
+        instead of colours (normal, bump and specular maps)."""
         tree = material.node_tree
         nodes, links = tree.nodes, tree.links
         filename = self.scene.images.get(layer.image, layer.image)
         texture = nodes.new("ShaderNodeTexImage")
-        texture.location = (-350, 0)
+        texture.location = (-350, y)
         texture.label = filename.replace("\\", "/").rsplit("/", 1)[-1]
         texture.image = load_image(self.resolver, filename, self.report, material.name, notes)
+        if data and texture.image.users <= 1:
+            texture.image.colorspace_settings.is_data = True
         if any(layer.alternate):
             texture.extension = "MIRROR"
         elif layer.mapping in {"UV", "UV_WRAPPED"} or layer.repeat != (1.0, 1.0):
@@ -150,25 +165,55 @@ class MaterialBuilder:
         uv_name = layer.uv_set
         if uv_name:
             uv = nodes.new("ShaderNodeUVMap")
-            uv.location = (-950, -100)
+            uv.location = (-950, y - 100)
             uv.uv_map = uv_name
             vector = uv.outputs["UV"]
         transform = _uv_transform(layer)
         if transform is not None:
             mapping = nodes.new("ShaderNodeMapping")
-            mapping.location = (-700, -100)
+            mapping.location = (-700, y - 100)
             mapping.vector_type = "POINT"
             scale, offset = transform
             mapping.inputs["Scale"].default_value = (scale[0], scale[1], 1.0)
             mapping.inputs["Location"].default_value = (offset[0], offset[1], 0.0)
             if vector is None:
                 coords = nodes.new("ShaderNodeTexCoord")
-                coords.location = (-950, -100)
+                coords.location = (-950, y - 100)
                 vector = coords.outputs["UV"]
             links.new(vector, mapping.inputs["Vector"])
             vector = mapping.outputs["Vector"]
         if vector is not None:
             links.new(vector, texture.inputs["Vector"])
+        return texture
+
+    def _specular(self, material, source: Material, layer: TextureLayer, _color_socket, bsdf,
+                  notes: list[str]) -> None:
+        texture = self._image_node(material, layer, notes, -350.0, data=True)
+        material.node_tree.links.new(texture.outputs["Color"], bsdf.inputs["Specular IOR Level"])
+
+    def _normal(self, material, source: Material, layer: TextureLayer, _color_socket, bsdf,
+                notes: list[str]) -> None:
+        texture = self._image_node(material, layer, notes, -700.0, data=True)
+        node = material.node_tree.nodes.new("ShaderNodeNormalMap")
+        node.location = (-50, -700)
+        if layer.uv_set:
+            node.uv_map = layer.uv_set
+        material.node_tree.links.new(texture.outputs["Color"], node.inputs["Color"])
+        material.node_tree.links.new(node.outputs["Normal"], bsdf.inputs["Normal"])
+
+    def _bump(self, material, source: Material, layer: TextureLayer, _color_socket, bsdf,
+              notes: list[str]) -> None:
+        texture = self._image_node(material, layer, notes, -700.0, data=True)
+        node = material.node_tree.nodes.new("ShaderNodeBump")
+        node.location = (-50, -700)
+        material.node_tree.links.new(texture.outputs["Color"], node.inputs["Height"])
+        material.node_tree.links.new(node.outputs["Normal"], bsdf.inputs["Normal"])
+
+    def _diffuse(self, material, source: Material, layer: TextureLayer, color_socket, bsdf,
+                 notes: list[str]) -> None:
+        tree = material.node_tree
+        nodes, links = tree.nodes, tree.links
+        texture = self._image_node(material, layer, notes)
         color = texture.outputs["Color"]
         blend = layer.blending if layer.blending is not None else 1.0
         diffuse_weight = layer.weights.get("diffuse", 1.0) if layer.weights else 1.0
@@ -187,7 +232,7 @@ class MaterialBuilder:
         if transparency > 0 or source.alpha < 1.0:
             links.new(texture.outputs["Alpha"], bsdf.inputs["Alpha"])
             material.surface_render_method = "BLENDED"
-        material["softimage_texture"] = filename
+        material["softimage_texture"] = self.scene.images.get(layer.image, layer.image)
 
 
 def _uv_transform(layer: TextureLayer):

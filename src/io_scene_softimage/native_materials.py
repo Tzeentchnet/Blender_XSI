@@ -13,6 +13,7 @@ import re
 
 import bpy
 
+from . import blender_images
 from .native_scn import materials as scn_materials
 
 COLOUR_INPUT = {   # surface ProgID family -> its main colour parameter
@@ -231,7 +232,6 @@ class Builder:
         lib, _, name = key.partition(".")
         mat = bpy.data.materials.new(name or key)
         mat["si_library"] = lib
-        mat.use_nodes = True
         nt = mat.node_tree
         for n in list(nt.nodes):
             nt.nodes.remove(n)
@@ -285,7 +285,6 @@ class Builder:
     def _legacy(self, source):
         """Material from an XSI 3.x shader (native_scn.materials_v3.LegacyMaterial)."""
         mat = bpy.data.materials.new(source.name)
-        mat.use_nodes = True
         nt = mat.node_tree
         nt.nodes.clear()
         out = nt.nodes.new("ShaderNodeOutputMaterial")
@@ -315,16 +314,7 @@ class Builder:
                 found = self.resolver.resolve(stored)
                 if found is not None:
                     break
-            if found is not None:
-                tex.image = bpy.data.images.load(str(found), check_existing=True)
-            else:
-                shown = paths[0] if paths else clip
-                img = bpy.data.images.new(clip or "missing", 8, 8)
-                img.source = "FILE"
-                img.filepath = shown
-                tex.image = img
-                notes.append("image file missing: %s" % shown)
-                self.report({"WARNING"}, "Material %s: image file missing: %s" % (mat.name, shown))
+            tex.image = self._load_image(mat, found, paths[0] if paths else clip, clip, notes)
             nt.links.new(tex.outputs["Color"], bsdf.inputs["Base Color"])
             if source.projections:
                 uvn = nt.nodes.new("ShaderNodeUVMap")
@@ -337,6 +327,20 @@ class Builder:
         if notes:
             mat["si_import_notes"] = "; ".join(notes)
         return mat
+
+    def _load_image(self, mat, found, stored, name, notes):
+        """The image of a clip, or a placeholder when its file is missing or unreadable."""
+        if found is not None:
+            try:
+                return blender_images.load(found)
+            except (OSError, RuntimeError, ValueError) as error:
+                notes.append("image could not be read: %s" % found)
+                self.report({"WARNING"}, "Material %s: cannot read %s: %s" % (mat.name, found, error))
+                return blender_images.placeholder(str(found), name)
+        notes.append("image file missing: %s" % stored)
+        self.report({"WARNING"}, "Material %s: image file missing: %s%s" % (
+            mat.name, stored, " (the image search stopped at its size limit)" if self.resolver.search_stopped else ""))
+        return blender_images.placeholder(stored, name)
 
     def _main_link(self, surf, fam):
         v = surf.params.get(COLOUR_INPUT.get(fam, ""))
@@ -358,21 +362,8 @@ class Builder:
         name, paths = (None, [])
         if img_shader.clip is not None:
             name, paths = scn_materials.clip_paths(self.sc.cfb, img_shader.clip)
-        found, shown = None, (paths[0] if paths else "")
-        for stored in paths:
-            hit = self.resolver.resolve(stored)
-            if hit is not None:
-                found = shown = str(hit)
-                break
-        if found:
-            tex.image = bpy.data.images.load(found, check_existing=True)
-        else:
-            img = bpy.data.images.new(name or "missing", 8, 8)
-            img.source = 'FILE'
-            img.filepath = shown
-            tex.image = img
-            notes.append("image file missing: %s" % shown)
-            self.report({'WARNING'}, "Material %s: image file missing: %s" % (mat.name, shown))
+        found = next((hit for hit in map(self.resolver.resolve, paths) if hit is not None), None)
+        tex.image = self._load_image(mat, found, paths[0] if paths else "", name, notes)
         uvn = nt.nodes.new("ShaderNodeUVMap")
         uvn.location = (-650, 0)
         tspace = img_shader.params.get("tspace_id")

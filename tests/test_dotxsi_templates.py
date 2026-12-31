@@ -122,8 +122,11 @@ class MeshTests(unittest.TestCase):
         cube = dotxsi.loads(text).objects[0]
         self.assertEqual(cube.mesh.clusters["Point"][1].tolist(), [0, 2])
         self.assertEqual(cube.properties["Info.Subdivision"], 2)
-        self.assertEqual(cube.light.kind, "SUN")
-        self.assertEqual(cube.transform.rotation, (-45.0, 35.26, -15.0))
+        # A node with a mesh keeps it; its light becomes a child object.
+        self.assertEqual(cube.kind, "MESH")
+        light = cube.children[0]
+        self.assertEqual((light.name, light.kind, light.light.kind), ("cube.light", "LIGHT", "SUN"))
+        self.assertEqual(light.transform.rotation, (-45.0, 35.26, -15.0))
 
 
 class ParserTests(unittest.TestCase):

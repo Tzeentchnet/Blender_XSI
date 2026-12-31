@@ -127,9 +127,18 @@ class LegacyEnvelopeTests(unittest.TestCase):
         def run(skip, values):
             return cnum((skip << 16) | len(values)) + struct.pack("<%df" % len(values), *values)
 
-        body = cnum(3) + b"\x00" * 12 + run(0, [100.0]) + run(1, [50.0]) + run(1, [100.0, 50.0])
-        matrix = envelope.decode_weights(body, obj(body), 2, 3)
+        def weight_map(runs):
+            table = cnum(2) + cnum(0) + b"\x00" + b"\x00" * 10 + cnum(3) + b"\x00" * 12 + runs
+            return b"\x01" + struct.pack("<I", 4) + b"\x00" * 4 + b"\x19" + struct.pack("<I", len(table)) + table
+
+        body = weight_map(run(0, [100.0]) + run(1, [50.0]) + run(1, [100.0, 50.0]))
+        matrix = envelope.decode_weights(body, obj(body))
         np.testing.assert_allclose(matrix, [[100, 0, 50], [0, 100, 50]])
+        # Softimage allows single weights below 0 % and above 100 %.
+        body = weight_map(run(0, [100.0, 107.5, 50.0]) + run(1, [-7.5, 50.0]))
+        np.testing.assert_allclose(envelope.decode_weights(body, obj(body)), [[100, 107.5, 50], [0, -7.5, 50]])
+        for damaged in (body[:20], body[:-4], weight_map(run(0, [100.0] * 7))):
+            self.assertIsNone(envelope.decode_weights(damaged, obj(damaged)))
 
     def test_bind_matrix(self):
         values = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 2.0, 37.5, 0.75, 1]

@@ -201,6 +201,47 @@ def matrix_eulers(rot: np.ndarray, order: str = "XYZ") -> np.ndarray:
     return np.unwrap(out, axis=0) if len(out) > 1 else out
 
 
+def axis_rotations(axis, angles_deg: np.ndarray) -> np.ndarray:
+    """(F, 3, 3) rotations about one axis for F angles in degrees."""
+    axis = np.asarray(axis, dtype=np.float64)
+    length = np.linalg.norm(axis)
+    if length < 1e-12:
+        return np.broadcast_to(np.eye(3), (len(angles_deg), 3, 3))
+    half = np.radians(np.asarray(angles_deg, dtype=np.float64)) * 0.5
+    return quaternion_matrices(np.column_stack((np.cos(half), np.sin(half)[:, None] * (axis / length))))
+
+
+def stack_matrices(stack, count: int = 1, animated=None) -> np.ndarray:
+    """(count, 4, 4) product of a transform stack (`model.TransformOp`), first step outermost.
+    `animated` maps (step, component) to `count` values that replace the stored one."""
+    out = np.broadcast_to(np.eye(4), (count, 4, 4))
+    for number, op in enumerate(stack):
+        values = np.tile(np.asarray(op.values, dtype=np.float64), (count, 1))
+        for component in range(values.shape[1]):
+            replacement = (animated or {}).get((number, component))
+            if replacement is not None:
+                values[:, component] = replacement
+        step = np.broadcast_to(np.eye(4), (count, 4, 4)).copy()
+        if op.kind == "TRANSLATE":
+            step[:, :3, 3] = values
+        elif op.kind == "SCALE":
+            step[:, [0, 1, 2], [0, 1, 2]] = values
+        else:
+            step[:, :3, :3] = axis_rotations(op.values[:3], values[:, 3])
+        out = out @ step
+    return np.array(out)
+
+
+def local_matrix(transform) -> np.ndarray:
+    """4x4 matrix of a `model.Transform` (its stack, matrix, or scale / rotation / translation)."""
+    if transform.stack:
+        return stack_matrices(transform.stack)[0]
+    if transform.matrix is not None:
+        return np.asarray(transform.matrix, dtype=np.float64)
+    return transform_matrix(transform.position, transform.rotation, transform.scale,
+                            transform.rotation_order, transform.quaternion)
+
+
 def transform_matrix(position, rotation_deg, scale, order: str = "XYZ", quaternion=None) -> np.ndarray:
     """Single 4x4 local matrix of a Softimage SRT (scale, then rotation, then translation)."""
     if quaternion is not None and np.linalg.norm(quaternion) > 1e-9:

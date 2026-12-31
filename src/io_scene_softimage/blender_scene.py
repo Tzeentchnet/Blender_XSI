@@ -10,10 +10,9 @@ their children a P^-1 on the left.
 
 Skeletons: nodes chosen by `skeleton.plan` become bones of one armature per skeleton. A bone's rest
 matrix is the node's rest frame (in armature space) rotated so that the bone's Y axis follows the node's
-X axis (Softimage chains point down X): B = normalize(N @ R). Pose: for a bone whose parent bone is p,
-basis = B^-1 @ B_p @ R^-1 @ L(t) @ R (root bones: B^-1 @ L(t) @ R), where L(t) is the node's converted
-local matrix. Objects parented to a bone use matrix_parent_inverse = T(0, -length, 0) @ R^-1 so their
-basis stays the node-local matrix.
+X axis (Softimage chains point down X): B = normalize(N @ R); `skeleton.Plan.pose_basis` gives the pose
+channels for a node's local matrices. Objects parented to a bone undo the same rest offset in
+matrix_parent_inverse, so their basis stays the node-local matrix.
 """
 
 from __future__ import annotations
@@ -31,14 +30,13 @@ from . import blender_anim, blender_mesh, convert, skeleton
 from .blender_materials import MaterialBuilder
 from .convert import AxisConversion
 from .images import ImageResolver
-from .model import AnimationCurve, Scene, SceneObject, Transform
+from .model import AnimationCurve, NameIndex, Scene, SceneObject, Transform, nearest
 
 Report = Callable[[set[str], str], None]
 LIGHT_POWER = {"POINT": 1000.0, "SPOT": 2000.0, "SUN": 3.0, "AREA": 1000.0}
-R_BONE = np.array([[0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0],
-                   [0.0, 0.0, 0.0, 1.0]])   # Rz(-90): bone Y follows node X
-R_BONE_INV = R_BONE.T
 FIXED_KINDS = {"CAMERA", "LIGHT"}
+TRANSFORM_PROPS = {"location", "rotation", "scale", "stack"}
+MAX_SAMPLES = 50_000
 
 
 @dataclass
@@ -57,13 +55,6 @@ class ImportOptions:
 
 def to_matrix(array: np.ndarray) -> Matrix:
     return Matrix(np.asarray(array, dtype=np.float64).tolist())
-
-
-def local_matrix(transform: Transform) -> np.ndarray:
-    return convert.transform_matrix(
-        transform.position, transform.rotation, transform.scale, transform.rotation_order,
-        transform.quaternion,
-    )
 
 
 # Kept for backwards compatibility with earlier versions of this module.
@@ -93,6 +84,7 @@ class SceneBuilder:
         self.bone_names: dict[int, str] = {}                 # id(node) -> Blender bone name
         self.bone_children: list[tuple[bpy.types.Object, SceneObject, np.ndarray]] = []
         self.shape_key_names: dict[int, list[str | None]] = {}
+        self.enveloped: set[int] = set()                     # id(node) of meshes placed by their armature
 
     # .................................................................. entry
     def build(self) -> list[bpy.types.Object]:
@@ -129,7 +121,7 @@ class SceneBuilder:
     # .................................................................. objects
     def _local(self, node: SceneObject, transform: Transform | None = None) -> np.ndarray:
         """Converted local matrix including camera / light frame fixes."""
-        matrix = self.conv.transform(local_matrix(transform or node.transform))
+        matrix = self.conv.transform(convert.local_matrix(transform or node.transform))
         parent = node.parent
         if parent is not None and parent.kind in FIXED_KINDS:
             matrix = self.P_inv @ matrix
@@ -143,8 +135,9 @@ class SceneBuilder:
         group = plan.group_of.get(id(node))
         if group is not None:
             arm = self._armature_object(group, parent_obj, parent_world)
-            world = self.world[id(group)] @ plan.rest_arm[id(node)]
-            self.world[id(node)] = world
+            bone_parent = plan.bone_parent.get(id(node))
+            above = self.world[id(group)] if bone_parent is None else self.world[id(bone_parent)]
+            self.world[id(node)] = above @ self.conv.transform(convert.local_matrix(node.transform))
             if node.mesh is not None or node.camera is not None or node.light is not None:
                 # The bone's own geometry (bone display boxes, deformer meshes) rides on the bone.
                 obj = self._make_object(node)
@@ -224,6 +217,8 @@ class SceneBuilder:
     def _channel_compatible(self, node: SceneObject) -> bool:
         """Whether the node's transform maps component-wise to Blender loc / rot / scale."""
         if node.kind in FIXED_KINDS or self._look_at(node) is not None:
+            return False
+        if node.transform.stack or node.transform.matrix is not None:
             return False
         parent = node.parent
         return parent is None or parent.kind not in FIXED_KINDS
@@ -420,60 +415,135 @@ class SceneBuilder:
             obj.parent_bone = self.bone_names[id(bone_node)]
             offset = np.eye(4)
             offset[1, 3] = -plan.length[id(bone_node)]
-            obj.matrix_parent_inverse = to_matrix(offset @ R_BONE_INV)
+            obj.matrix_parent_inverse = to_matrix(offset @ np.linalg.inv(plan.pose_right[id(bone_node)]))
 
     def _deformers(self) -> None:
         """Armature modifiers for enveloped meshes whose deformers became bones."""
         if not self.armatures:
             return
-        bone_owner: dict[str, bpy.types.Object] = {}
         plan = self.plan
         assert plan is not None
-        for group in plan.groups:
-            arm = self.armatures.get(id(group))
-            for node in group.nodes:
-                bone_owner.setdefault(node.name.casefold(), arm)
-                bone_owner.setdefault(node.name.rsplit(".", 1)[-1].casefold(), arm)
+        bones = NameIndex((node.name, node) for node in plan.all_nodes if id(node) in self.bone_names)
         for node in self.scene.walk():
             if node.mesh is None or not node.mesh.envelope_weights:
                 continue
             obj = self.made.get(id(node))
             if obj is None or obj.type != "MESH":
                 continue
-            arms = {bone_owner.get(name.casefold()) for name in node.mesh.envelope_weights}
-            arms.discard(None)
-            for arm in arms:
-                modifier = obj.modifiers.new("Softimage Envelope", "ARMATURE")
-                modifier.object = arm
-            if len(arms) == 1 and obj.parent_type == "BONE":
-                # An enveloped mesh must not also follow a bone (Softimage envelopes ignore the motion of
-                # the mesh's parents): keep its rest placement, parented to the armature object.
-                arm = next(iter(arms))
-                arm_world = self.world[id(self.armature_groups[arm.as_pointer()])]
-                obj.parent = arm
-                obj.parent_type = "OBJECT"
-                obj.matrix_parent_inverse = Matrix.Identity(4)
-                obj.matrix_basis = to_matrix(np.linalg.inv(arm_world) @ self.world[id(node)])
-            # Vertex group names must match Blender bone names (which may have been truncated).
-            by_name = {n.name.casefold(): n for n in plan.all_nodes}
+            deformers = {}
             for name in node.mesh.envelope_weights:
-                target = by_name.get(name.casefold())
-                if target is not None and id(target) in self.bone_names:
-                    group = obj.vertex_groups.get(name[:63])
-                    if group is not None:
-                        group.name = self.bone_names[id(target)]
+                bone = node.mesh.envelope_nodes.get(name)
+                if bone is None or id(bone) not in self.bone_names:
+                    bone = nearest(bones.find_all(name), node)
+                deformers[name] = bone
+            groups = {id(plan.group_of[id(bone)]): plan.group_of[id(bone)]
+                      for bone in deformers.values() if bone is not None}
+            for group in groups.values():
+                modifier = obj.modifiers.new("Softimage Envelope", "ARMATURE")
+                modifier.object = self.armatures[id(group)]
+            if len(groups) == 1:
+                self._place_enveloped(node, obj, next(iter(groups.values())))
+            elif groups:
+                self.report({"WARNING"}, f"{node.name}: its envelope uses bones of {len(groups)} armatures; vertices "
+                                         "that follow more than one of them may be slightly off.")
+            # Vertex group names must match Blender bone names (which may have been shortened).
+            renamed = [(obj.vertex_groups.get(name[:63]), bone) for name, bone in deformers.items()]
+            renamed = [(group, bone) for group, bone in renamed if group is not None and bone is not None]
+            for index, (group, _bone) in enumerate(renamed):
+                group.name = f"softimage_{index}"      # out of the way: one model's bone may have another's old name
+            for group, bone in renamed:
+                group.name = self.bone_names[id(bone)]
+
+    def _place_enveloped(self, node: SceneObject, obj: bpy.types.Object, group: skeleton.Group) -> None:
+        """Softimage envelopes start from the mesh's own base pose and ignore its motion and that of its
+        parents. Where that matters, hold the mesh still relative to the armature."""
+        world = self.world[id(node)]
+        if node.base_pose is not None:
+            world = self.conv.transform(convert.local_matrix(node.base_pose))
+        moved = not np.allclose(world, self.world[id(node)], atol=1e-5 * max(1.0, self.conv.scale))
+        if not moved and obj.parent_type != "BONE" and not self._moves_apart(node, group.parent):
+            return
+        arm = self.armatures[id(group)]
+        old_world, basis = self.world[id(node)], np.linalg.inv(self.world[id(group)]) @ world
+        obj.parent = arm
+        obj.parent_type = "OBJECT"
+        obj.matrix_parent_inverse = Matrix.Identity(4)
+        obj.matrix_basis = to_matrix(basis)
+        self.enveloped.add(id(node))
+        if moved:
+            for child in obj.children:      # keep the objects below the mesh where they are
+                child.matrix_parent_inverse = to_matrix(np.linalg.inv(world) @ old_world)
+
+    @staticmethod
+    def _moves_apart(node: SceneObject, other: SceneObject | None) -> bool:
+        """Whether an animated transform lies between the two nodes."""
+        def path(item: SceneObject | None) -> dict[int, SceneObject]:
+            out = {}
+            while item is not None:
+                out[id(item)] = item
+                item = item.parent
+            return out
+
+        first, second = path(node), path(other)
+        return any(
+            curve.prop in TRANSFORM_PROPS
+            for key in first.keys() ^ second.keys()
+            for curve in (first.get(key) or second[key]).animation
+        )
 
     # .................................................................. animation
     def _animate(self) -> None:
+        """One action per mixer clip, plus one for the curves that belong to no clip. The first one is
+        assigned; the others are kept for later use."""
         scene = self.scene
         stem = Path(scene.source_path).stem or scene.name
-        names = sorted({a.name for a in scene.actions})
-        action_name = stem if len(names) != 1 else f"{stem}|{names[0]}"
-        writer = blender_anim.ActionWriter(action_name)
+        clips = [clip for clip in scene.actions if clip.curves]
+        own_range = (scene.frame_start, scene.frame_end)
+        loose = any(c.action == "" and c.prop is not None for node in scene.walk() for c in node.animation) \
+            or any(node.mesh is not None and node.mesh.shape_keys and self._shape_driver(node) is None
+                   for node in scene.walk())
+
+        def clip_range(clip):
+            return (own_range[0] if clip.start is None else clip.start,
+                    own_range[1] if clip.end is None else clip.end)
+
+        parts: list[tuple[str, set[str], tuple[float, float]]] = []
+        if len(clips) == 1 and not (loose and self._clip_replaces_loose_curves()):
+            parts.append((f"{stem}|{clips[0].name}", {"", clips[0].name}, clip_range(clips[0])))
+        else:
+            parts.extend((f"{stem}|{clip.name}", {clip.name}, clip_range(clip)) for clip in clips)
+            if loose or not clips:
+                parts.append((stem, {""}, own_range))
+        made = []
+        for number, (name, included, frames) in enumerate(parts):
+            writer = blender_anim.ActionWriter(name, "ALL" if number == 0 else "FREE" if "" in included else "NONE")
+            self._write_part(writer, included)
+            action = writer.finish(*frames)
+            if action is not None:
+                action["softimage_clips"] = ", ".join(sorted(included - {""}))
+                made.append(action)
+        if len(made) > 1:
+            self.report({"INFO"}, f"{stem}: imported {len(made)} actions; {made[0].name!r} is active.")
+        if made and self.options.set_scene_frames:
+            self._set_scene_frames()
+
+    def _clip_replaces_loose_curves(self) -> bool:
+        """Whether a clip and the scene's own curves animate the same channel."""
+        for node in self.scene.walk():
+            channels: dict[tuple, str] = {}
+            for curve in node.animation:
+                if curve.prop is not None:
+                    key = (curve.prop, curve.op, curve.index)
+                    if channels.setdefault(key, curve.action) != curve.action:
+                        return True
+        return False
+
+    def _write_part(self, writer, included: set[str]) -> None:
+        """Write the curves of the given clips ("" stands for the curves outside clips)."""
         plan = self.plan
         assert plan is not None
-        for node in scene.walk():
-            curves = [c for c in node.animation if c.prop is not None and len(c.frames)]
+        for node in self.scene.walk():
+            curves = [c for c in node.animation if c.prop is not None and len(c.frames) and c.action in included]
             if not curves:
                 continue
             if id(node) in plan.group_of:
@@ -483,20 +553,17 @@ class SceneBuilder:
                 continue
             self._animate_object(writer, node, obj, curves)
         for group in plan.groups:
-            self._animate_armature(writer, group)
+            self._animate_armature(writer, group, included)
         if self.options.import_shape_animation:
-            for node in scene.walk():
+            for node in self.scene.walk():
                 if node.mesh is not None and node.mesh.shape_keys and id(node) in self.made:
-                    self._animate_shapes(writer, node, self.made[id(node)])
-        starts = [a.start for a in scene.actions if a.start is not None]
-        ends = [a.end for a in scene.actions if a.end is not None]
-        action = writer.finish(
-            min(starts) if starts else scene.frame_start, max(ends) if ends else scene.frame_end
-        )
-        if action is not None:
-            action["softimage_clips"] = ", ".join(names)
-            if self.options.set_scene_frames:
-                self._set_scene_frames()
+                    driver = self._shape_driver(node)
+                    if (driver.action if driver is not None else "") in included:
+                        self._animate_shapes(writer, node, self.made[id(node)])
+
+    @staticmethod
+    def _shape_driver(node: SceneObject) -> AnimationCurve | None:
+        return next((c for c in node.animation if c.prop == "shape_animation"), None)
 
     def _set_scene_frames(self) -> None:
         scene, target = self.scene, self.context.scene
@@ -508,8 +575,8 @@ class SceneBuilder:
             target.render.fps_base = fps / scene.frame_rate if fps else 1.0
 
     def _animate_object(self, writer, node: SceneObject, obj, curves: list[AnimationCurve]) -> None:
-        transform_curves = [c for c in curves if c.prop in {"location", "rotation", "scale"}]
-        if transform_curves:
+        transform_curves = [c for c in curves if c.prop in TRANSFORM_PROPS]
+        if transform_curves and id(node) not in self.enveloped:
             if self._channel_compatible(node) and node.transform.quaternion is None:
                 for curve in transform_curves:
                     self._write_remapped(writer, obj, curve)
@@ -537,18 +604,35 @@ class SceneBuilder:
                          group=obj.name)
 
     def _sample_frames(self, curves: list[AnimationCurve]) -> np.ndarray:
-        frames = np.unique(np.concatenate([np.asarray(c.frames) for c in curves]))
-        smooth = any(c.handles_left is not None or c.interpolation.upper() in {"CUBIC", "HERMITE", "BEZIER"}
-                     for c in curves)
-        if smooth and len(frames) > 1:
-            dense = np.arange(math.floor(frames[0]), math.ceil(frames[-1]) + 1, 1.0)
-            frames = np.unique(np.concatenate((frames, dense)))
+        # Between keys, Blender interpolates the sampled matrices, which only follows straight-line motion.
+        # Curved interpolation and Euler rotations need a sample on every frame.
+        curved = any(
+            "CONSTANT" not in c.interpolation.upper()
+            and (c.prop in {"rotation", "stack"} or c.handles_left is not None
+                 or c.interpolation.upper() in {"CUBIC", "HERMITE", "BEZIER"})
+            for c in curves
+        )
+        return self._frames(curves, curved)
+
+    @staticmethod
+    def _frames(curves: list[AnimationCurve], every: bool) -> np.ndarray:
+        """The frames that have a key, with `every` also all whole frames between the first and the last key."""
+        frames = np.unique(np.concatenate([np.asarray(c.frames, dtype=np.float64) for c in curves]))
+        if every and len(frames) > 1:
+            first, last = math.floor(frames[0]), math.ceil(frames[-1])
+            step = max(1, math.ceil((last - first) / MAX_SAMPLES))
+            frames = np.unique(np.concatenate((frames, np.arange(first, last + 1, step, dtype=np.float64))))
         return frames
 
     def _sample_local(self, node: SceneObject, curves: list[AnimationCurve], frames: np.ndarray) -> np.ndarray:
         """Node-local Softimage matrices (F, 4, 4) at the given frames."""
         transform = node.transform
         count = len(frames)
+        if transform.stack:
+            animated = {(c.op, c.index): c.evaluate(frames) for c in curves if c.prop == "stack"}
+            return convert.stack_matrices(transform.stack, count, animated)
+        if transform.matrix is not None:
+            return np.tile(convert.local_matrix(transform), (count, 1, 1))
         channels = {
             "location": np.tile(np.asarray(transform.position, dtype=np.float64), (count, 1)),
             "rotation": np.tile(np.asarray(transform.rotation, dtype=np.float64), (count, 1)),
@@ -584,14 +668,15 @@ class SceneBuilder:
             writer.add_curve(obj, "rotation_quaternion", index, frames, quaternions[:, index], mode,
                              group=obj.name)
 
-    def _animate_armature(self, writer, group: skeleton.Group) -> None:
+    def _animate_armature(self, writer, group: skeleton.Group, included: set[str]) -> None:
         plan = self.plan
         assert plan is not None
         arm = self.armatures.get(id(group))
         if arm is None:
             return
         animated = [
-            (node, [c for c in node.animation if c.prop in {"location", "rotation", "scale"} and len(c.frames)])
+            (node, [c for c in node.animation
+                    if c.prop in TRANSFORM_PROPS and len(c.frames) and c.action in included])
             for node in group.nodes
         ]
         animated = [(node, curves) for node, curves in animated if curves]
@@ -603,13 +688,7 @@ class SceneBuilder:
         ) else "LINEAR"
         for node, curves in animated:
             local = self.conv.transform(self._sample_local(node, curves, frames))
-            bone_rest = plan.bone_rest[id(node)]
-            parent = plan.bone_parent.get(id(node))
-            if parent is not None:
-                pose = plan.bone_rest[id(parent)] @ R_BONE_INV @ local @ R_BONE
-            else:
-                pose = local @ R_BONE
-            basis = np.linalg.inv(bone_rest) @ pose
+            basis = plan.pose_basis(node, local)
             locations, quaternions, scales = convert.decompose(basis)
             name = self.bone_names[id(node)]
             prefix = f'pose.bones["{bpy.utils.escape_identifier(name)}"]'
@@ -632,11 +711,11 @@ class SceneBuilder:
         key = obj.data.shape_keys
         if key is None or not names:
             return
-        driver = next((c for c in node.animation if c.prop == "shape_animation"), None)
+        driver = self._shape_driver(node)
         constant = "CONSTANT" in mesh.shape_interpolation
         if driver is not None:
-            frames = np.asarray(driver.frames, dtype=np.float64)
-            values = np.asarray(driver.values, dtype=np.float64)
+            frames = self._frames([driver], every=True)
+            values = driver.evaluate(frames)
             numbers = []
             for shape in mesh.shape_keys:
                 digits = "".join(ch for ch in shape.name if ch.isdigit())
@@ -649,15 +728,18 @@ class SceneBuilder:
         for number, name in zip(numbers, names):
             if name is None or number is None:
                 continue
-            distance = np.abs(values - number)
-            near = distance <= 1.0 + 1e-9
-            if not near.any():
-                continue
-            weights = np.clip(1.0 - distance[near], 0.0, 1.0)
+            weights = np.clip(1.0 - np.abs(values - number), 0.0, 1.0)
             if constant:
-                weights = (distance[near] < 0.5).astype(np.float64)
+                weights = (weights > 0.5).astype(np.float64)
+            used = weights > 0.0
+            if not used.any():
+                continue
+            # A key on either side brings the shape in from 0 and back, however far the curve jumps.
+            near = used.copy()
+            near[:-1] |= used[1:]
+            near[1:] |= used[:-1]
             path = f'key_blocks["{bpy.utils.escape_identifier(name)}"].value'
-            writer.add_curve(key, path, 0, frames[near], weights, "CONSTANT" if constant else "LINEAR")
+            writer.add_curve(key, path, 0, frames[near], weights[near], "CONSTANT" if constant else "LINEAR")
 
 
 def build(context, scene: Scene, *, report: Report, options: ImportOptions | None = None,

@@ -5,14 +5,20 @@ Reverse engineered from the Half-Life 2 source scenes (XSI 3.0 - 3.51), see docs
 
 * The envelope operator (class 470cf890) refers to: the polymsh it deforms, the mesh's global kinematic
   state, the point cluster it applies to (e4dd8e40), the weight map (c0fbfe80), then one pair per deformer:
-  the deformer's bind matrix object (12f18b50) followed by the deformer's global kinematic state.
-* Bind matrix objects hold 16 compact doubles (records.cdouble): a 4x4 matrix in row-vector convention
-  (translation in the last row), the deformer's global transform when the envelope was applied.
-* The weight map holds, after a header (deformer count, per-deformer display colours, point count and a
-  point-sized block), a run-length encoded deformer x point matrix of float32 weights in percent. Each run
-  is a compact number v = (skip << 16) | count followed by `count` float32 values: skip `skip` cells
-  (zero weight), then store `count` cells. Rows are deformers in operator order; columns are the cluster's
-  points. Every point's weights sum to 100.
+  the deformer's bind matrix object (12f18b50) followed by the deformer's global kinematic state. When the
+  skeleton belongs to another model, the pairs are references into that model's stream (Obj.external).
+* Bind matrix objects hold the deformer's global transform when the envelope was applied, in one of two
+  layouts: 16 compact doubles (records.cdouble), a 4x4 matrix in row-vector convention (translation in the
+  last row); or, in later versions, an FSRT1010 chunk with scaling, translation and Euler angles.
+* Between the weight map and the first pair stands one more bind matrix object, without a kinematic state:
+  the global transform of the mesh itself when the envelope was applied. Softimage places the points with it
+  and then moves them by the deformers only, whatever the mesh's present transform.
+* The weight map holds, after its parameter block: <u8> <u32 size> <deformer count> <number> <u8>, five bytes
+  per deformer (display colours), the point count, a float32 per point, then a run-length encoded deformer x
+  point matrix of float32 weights in percent. Each run is a compact number v = (skip << 16) | count followed
+  by `count` float32 values: skip `skip` cells (zero weight), then store `count` cells. Rows are deformers in
+  operator order; columns are the cluster's points. A point's weights usually sum to 100, but single weights
+  may be negative or above 100.
 """
 
 from __future__ import annotations
@@ -21,6 +27,7 @@ import struct
 
 import numpy as np
 
+from .. import convert
 from .records import Lost, cdouble, cnum
 
 CLS_ENVELOPE = "470cf890-d3aa-11d0-996c-00a0243f0e60"
@@ -29,8 +36,27 @@ CLS_BIND = "12f18b50-d380-11d0-9225-08003629ea02"
 CLS_POINT_CLUSTER = "e4dd8e40-1e1c-11d0-aa2e-00a0243e34c4"
 
 
+def _srt_matrix(d: bytes, obj) -> np.ndarray | None:
+    """FSRT1010 <u32 size> <u16> <3 f64 scaling> <u8> <3 f64 translation> ATOR <u32> <u32 size = 25>
+    <u8 kind = 0> <3 f64 XYZ angles in radians>."""
+    p = d.find(b"FSRT1010", obj.body, obj.end)
+    if p < 0 or p + 100 > obj.end or d[p + 63:p + 67] != b"ATOR":
+        return None
+    size, kind = struct.unpack_from("<IB", d, p + 71)
+    if size != 25 or kind != 0:
+        return None
+    scaling = struct.unpack_from("<3d", d, p + 14)
+    translation = struct.unpack_from("<3d", d, p + 39)
+    angles = np.degrees(struct.unpack_from("<3d", d, p + 76))
+    matrix = convert.transform_matrix(translation, tuple(angles), scaling)
+    return matrix if np.isfinite(matrix).all() else None
+
+
 def bind_matrix(d: bytes, obj) -> np.ndarray | None:
     """The 4x4 bind matrix (column-vector convention) of a 12f18b50 object, or None."""
+    matrix = _srt_matrix(d, obj)
+    if matrix is not None:
+        return matrix
     for start in range(obj.body, min(obj.end, obj.body + 128)):
         try:
             q = start
@@ -48,28 +74,30 @@ def bind_matrix(d: bytes, obj) -> np.ndarray | None:
     return None
 
 
-def decode_weights(d: bytes, obj, deformers: int, points: int) -> np.ndarray | None:
-    """deformers x points weight matrix (percent), or None when the layout is not recognized."""
+def decode_weights(d: bytes, obj) -> np.ndarray | None:
+    """deformers x points weight matrix (percent) of a c0fbfe80 object, or None when it is damaged."""
+    try:
+        p = obj.body + 5 + struct.unpack_from("<I", d, obj.body + 1)[0]      # past the parameter block
+        end = p + 5 + struct.unpack_from("<I", d, p + 1)[0]
+        deformers, p = cnum(d, p + 5)
+        _unknown, p = cnum(d, p)
+        points, p = cnum(d, p + 1 + 5 * deformers)
+    except (Lost, IndexError, struct.error):
+        return None
+    if end > obj.end or not deformers or not points or p + 4 * points > end:
+        return None
+    matrix = _runs(d, p + 4 * points, end, deformers, points)
+    return matrix if matrix is not None and np.isfinite(matrix).all() else None
+
+
+def _runs(d: bytes, p: int, end: int, deformers: int, points: int) -> np.ndarray | None:
     cells = deformers * points
-    candidates = []
-    for width_bytes in _cnum_encodings(points):
-        p = d.find(width_bytes, obj.body, obj.end)
-        while p >= 0:
-            after = p + len(width_bytes)
-            candidates.extend((after + 4 * points, after))
-            p = d.find(width_bytes, p + 1, obj.end)
-    for start in candidates:
-        matrix = _runs(d, start, obj.end, cells)
-        if matrix is not None:
-            return matrix.reshape(deformers, points)
-    return None
-
-
-def _runs(d: bytes, p: int, end: int, cells: int) -> np.ndarray | None:
+    if cells > 1 << 28:
+        return None
     out = np.zeros(cells, dtype=np.float32)
     cell = 0
     try:
-        while cell < cells:
+        while cell < cells and p < end:
             v, p = cnum(d, p)
             count, skip = v & 0xFFFF, v >> 16
             cell += skip
@@ -81,23 +109,7 @@ def _runs(d: bytes, p: int, end: int, cells: int) -> np.ndarray | None:
                 cell += count
     except (Lost, IndexError):
         return None
-    if cell != cells or end - p > 64:
-        return None
-    if not np.isfinite(out).all() or out.min() < -1e-3 or out.max() > 100.0 + 1e-2:
-        return None
-    return out
-
-
-def _cnum_encodings(v: int) -> list[bytes]:
-    out = []
-    if v < 0x10:
-        out.append(bytes([0xF0 | v]))
-    if v < 0x1000:
-        out.append(bytes([0xE0 | (v & 15), v >> 4]))
-    if v < 0x100000:
-        out.append(bytes([0xD0 | (v & 15), (v >> 4) & 255, v >> 12]))
-    out.append(bytes([0xC0 | (v & 15), (v >> 4) & 255, (v >> 12) & 255, (v >> 20) & 255]))
-    return out
+    return out.reshape(deformers, points) if cell == cells else None
 
 
 def _named_owner(obj):
@@ -195,6 +207,10 @@ def _attach_bmsh(sc) -> None:
             sc.warnings.append(
                 f"{target.name}: legacy envelope bind matrices could not be decoded"
             )
+        nodes = {
+            name: so for so in sc.objects for name, owner in deformers
+            if getattr(so, "body", None) == (st, owner)
+        }
         used = set()
         envelope = {}
         valid = True
@@ -214,16 +230,26 @@ def _attach_bmsh(sc) -> None:
                 np.ones(len(vertices), dtype=np.float32),
             )
         if valid:
-            target.envelope = envelope
+            target.envelope, target.envelope_nodes = envelope, nodes
+
+
+def _links(sc, st, obj) -> list[tuple]:
+    """(stream, object or None) for every reference of `obj`, in file order, also into other streams."""
+    owners = {}
+    for other in sc.models.values():
+        if other.owner is not None:
+            owners.setdefault(other.owner, []).append(other)
+    found = [(pos, st, st.by_handle.get(handle)) for handle, _cls, pos in obj.refs]
+    for owner, handle, pos in obj.external:
+        other = next((s for s in owners.get(owner, ()) if handle in s.by_handle), None)
+        found.append((pos, other, other.by_handle[handle] if other is not None else None))
+    return [(stream, target) for _pos, stream, target in sorted(found, key=lambda item: item[0])]
 
 
 def attach(sc) -> None:
-    """Fill `envelope` ({deformer name: (vertices, weights 0..1)}) on enveloped polymsh objects and
-    `bind_matrix` (Softimage global 4x4) on their deformers."""
-    from .materials import cluster_elements
-
+    """Fill `envelope` ({deformer name: (vertices, weights)}, 1.0 = 100 %), `envelope_nodes` and `envelope_bind` on
+    enveloped polymsh objects and `bind_matrix` (Softimage global 4x4) on their deformers."""
     by_primitive = {}
-    kine_owner = getattr(sc, "kine_global_owner", {})
     for so in sc.objects:
         if so.kind == "polymsh" and so.primitive is not None and so.mesh is not None:
             body = getattr(so, "body", None)
@@ -231,40 +257,58 @@ def attach(sc) -> None:
                 by_primitive[(id(body[0]), so.primitive.handle)] = so
     for st in sc.models.values():
         for op in st.objects:
-            if st.guid(op.pbase) != CLS_ENVELOPE or not op.refs:
+            if st.guid(op.pbase) != CLS_ENVELOPE or not (op.refs or op.external):
                 continue
-            refs = [st.by_handle.get(h) for h, _c, _p in op.refs]
-            target = next((by_primitive.get((id(st), r.handle)) for r in refs if r is not None
-                           and (id(st), r.handle) in by_primitive), None)
-            if target is None:
-                continue
-            weights_obj = next((r for r in refs if r is not None and st.guid(r.pbase) == CLS_WEIGHTS), None)
-            cluster = next((r for r in refs if r is not None and st.guid(r.pbase) == CLS_POINT_CLUSTER), None)
-            pairs = []
-            for first, second in zip(refs, refs[1:]):
-                if (first is not None and second is not None and st.guid(first.pbase) == CLS_BIND
-                        and second.handle in kine_owner.get(id(st), {})):
-                    pairs.append((first, kine_owner[id(st)][second.handle]))
-            if weights_obj is None or not pairs:
-                continue
-            npts = len(target.mesh.points)
-            columns = cluster_elements(st, cluster) if cluster is not None else None
-            ncols = len(columns) if columns else npts
-            matrix = decode_weights(st.data, weights_obj, len(pairs), ncols)
-            if matrix is None and ncols != npts:
-                columns, ncols = None, npts
-                matrix = decode_weights(st.data, weights_obj, len(pairs), npts)
-            if matrix is None:
-                sc.warnings.append("%s: envelope weights could not be decoded" % target.name)
-                continue
-            vertex_of_column = np.asarray(columns if columns else range(ncols), dtype=np.int64)
-            envelope = {}
-            for row, (bind_obj, deformer) in enumerate(pairs):
-                nonzero = np.flatnonzero(matrix[row] > 1e-6)
-                if len(nonzero):
-                    envelope[deformer.name] = (vertex_of_column[nonzero], matrix[row, nonzero] / 100.0)
-                bind = bind_matrix(st.data, bind_obj)
-                if bind is not None and getattr(deformer, "bind_matrix", None) is None:
-                    deformer.bind_matrix = bind
-            target.envelope = envelope
+            links = [(stream, obj) for stream, obj in _links(sc, st, op) if obj is not None]
+            target = next((by_primitive[(id(stream), obj.handle)] for stream, obj in links
+                           if (id(stream), obj.handle) in by_primitive), None)
+            problem = _attach_operator(sc, target, links) if target is not None else ""
+            if problem:
+                sc.warnings.append("%s: imported without its envelope (skinning): %s" % (target.name, problem))
     _attach_bmsh(sc)
+
+
+def _attach_operator(sc, target, links) -> str:
+    """Store one envelope operator's data on its target. Returns why that is not possible, or ""."""
+    from .materials import cluster_elements
+
+    def first(guid):
+        return next(((stream, obj) for stream, obj in links if stream.guid(obj.pbase) == guid), None)
+
+    kine_owner = getattr(sc, "kine_global_owner", {})
+    pairs, own = [], None
+    for (stream, obj), (next_stream, following) in zip(links, links[1:]):
+        if stream.guid(obj.pbase) != CLS_BIND:
+            continue
+        deformer = kine_owner.get(id(next_stream), {}).get(following.handle)
+        if deformer is not None:
+            pairs.append((stream, obj, deformer))
+        elif not pairs and own is None:
+            own = (stream, obj)
+    weights, cluster = first(CLS_WEIGHTS), first(CLS_POINT_CLUSTER)
+    if weights is None or not pairs:
+        return "its deformers or weights were not found"
+    matrix = decode_weights(weights[0].data, weights[1])
+    if matrix is None or len(matrix) != len(pairs):
+        return "its weights could not be decoded"
+    points, stored = len(target.mesh.points), matrix.shape[1]
+    columns = cluster_elements(*cluster) if cluster is not None else None
+    if not columns or len(columns) != stored:
+        columns = range(stored) if stored == points else None
+    if columns is None or max(columns) >= points:
+        return "its weights are for %d points, but the stored mesh has %d" % (stored, points)
+    vertex_of_column = np.asarray(columns, dtype=np.int64)
+    envelope, nodes = {}, {}
+    for row, (stream, bind_obj, deformer) in enumerate(pairs):
+        nonzero = np.flatnonzero(np.abs(matrix[row]) > 1e-6)
+        if len(nonzero):
+            name = deformer.name if deformer.name not in envelope else deformer.full_name
+            envelope[name] = (vertex_of_column[nonzero], matrix[row, nonzero] / 100.0)
+            nodes[name] = deformer
+        bind = bind_matrix(stream.data, bind_obj)
+        if bind is not None and getattr(deformer, "bind_matrix", None) is None:
+            deformer.bind_matrix = bind
+    target.envelope, target.envelope_nodes = envelope, nodes
+    if own is not None:
+        target.envelope_bind = bind_matrix(own[0].data, own[1])
+    return ""

@@ -8,8 +8,9 @@ Softimage's own conventions (Y up, degrees); `blender_scene` converts.
 
 from __future__ import annotations
 
+from collections import defaultdict
 from dataclasses import dataclass, field
-from typing import Iterator
+from typing import Generic, Iterable, Iterator, TypeVar
 
 import numpy as np
 
@@ -20,12 +21,26 @@ Vec4 = tuple[float, float, float, float]
 
 
 @dataclass
+class TransformOp:
+    """One step of a transform stack (XSI_Polymatricks): a translation or scale (x, y, z), or a rotation
+    (axis x, y, z, angle in degrees)."""
+
+    kind: str                                  # TRANSLATE, ROTATE, SCALE
+    name: str
+    values: tuple[float, ...]
+
+
+@dataclass
 class Transform:
     position: Vec3 = (0.0, 0.0, 0.0)
     rotation: Vec3 = (0.0, 0.0, 0.0)          # degrees
     scale: Vec3 = (1.0, 1.0, 1.0)
     rotation_order: str = "XYZ"
     quaternion: Vec4 | None = None             # (w, x, y, z); overrides `rotation` when set
+    # Full 4x4 matrix (rows, column-vector convention); overrides all of the above when set.
+    matrix: tuple[Vec4, Vec4, Vec4, Vec4] | None = None
+    # Ordered transform stack, first step outermost; overrides all of the above when not empty.
+    stack: list[TransformOp] = field(default_factory=list)
 
 
 @dataclass
@@ -34,8 +49,9 @@ class AnimationCurve:
 
     `channel` is the raw Softimage name; `target` the object it belongs to; `prop` and `index` the
     resolved transform component ('location' / 'rotation' / 'scale' / 'visibility' / custom, 0..2), or
-    None when the channel is not understood. Tangents, when present, are absolute (frame, value) handle
-    positions for Bezier interpolation.
+    None when the channel is not understood. 'stack' curves drive component `index` of step `op` of the
+    object's transform stack. Tangents, when present, are absolute (frame, value) handle positions for
+    Bezier interpolation. `action` names the clip the curve belongs to ("" for the scene's own curves).
     """
 
     target: str
@@ -48,6 +64,7 @@ class AnimationCurve:
     handles_left: np.ndarray | None = None     # (K, 2)
     handles_right: np.ndarray | None = None    # (K, 2)
     action: str = ""
+    op: int | None = None
 
     @property
     def keys(self) -> list[tuple[float, float]]:
@@ -82,6 +99,7 @@ class TextureLayer:
     """An image applied to a material (SI_Texture2D / XSI image shader)."""
 
     image: str
+    role: str = "DIFFUSE"                      # DIFFUSE, SPECULAR, NORMAL, BUMP, OTHER
     uv_set: str | None = None
     mapping: str = "UV"
     repeat: Vec2 = (1.0, 1.0)
@@ -115,6 +133,8 @@ class Mesh:
     material_names: list[str] = field(default_factory=list)
     face_material_index: np.ndarray | None = None                       # (P,) into material_names
     envelope_weights: dict[str, tuple[np.ndarray, np.ndarray]] = field(default_factory=dict)
+    # The node meant by each name in envelope_weights (several models may use the same names).
+    envelope_nodes: dict[str, "SceneObject"] = field(default_factory=dict, repr=False, compare=False)
     shape_keys: list[ShapeKey] = field(default_factory=list)
     shape_interpolation: str = "LINEAR"
     clusters: dict[str, tuple[str, np.ndarray]] = field(default_factory=dict)   # name -> (kind, indices)
@@ -176,7 +196,7 @@ class SceneObject:
     name: str
     kind: str = "EMPTY"                         # EMPTY, MESH, CAMERA, LIGHT, BONE, MODEL
     transform: Transform = field(default_factory=Transform)
-    base_pose: Transform | None = None
+    base_pose: Transform | None = None          # world space, when the envelope was applied
     visible: bool = True
     render_visible: bool = True
     material: str | None = None
@@ -239,6 +259,56 @@ class Scene:
                 for child in node.children:
                     child.parent = node
                     stack.append(child)
+
+
+# ---------------------------------------------------------------------- name lookup
+Item = TypeVar("Item")
+
+
+class NameIndex(Generic[Item]):
+    """Softimage name lookup, ignoring case. A full name (`Model.Object`) always wins; the part after
+    the last dot is only a fallback, because models may repeat it."""
+
+    def __init__(self, items: Iterable[tuple[str, Item]]):
+        self._full: dict[str, list[Item]] = defaultdict(list)
+        self._short: dict[str, list[Item]] = defaultdict(list)
+        for name, item in items:
+            key = name.casefold()
+            self._full[key].append(item)
+            self._short[key.rsplit(".", 1)[-1]].append(item)
+
+    def find_all(self, name: str) -> list[Item]:
+        key = name.casefold()
+        return self._full.get(key) or self._short.get(key.rsplit(".", 1)[-1]) or []
+
+    def find(self, name: str) -> Item | None:
+        found = self.find_all(name)
+        return found[0] if found else None
+
+
+def nearest(candidates: list[SceneObject], reference: SceneObject) -> SceneObject | None:
+    """The candidate that shares the most ancestors with `reference` (the first one on a tie)."""
+    if len(candidates) < 2:
+        return candidates[0] if candidates else None
+
+    def path(node: SceneObject | None) -> list[int]:
+        out = []
+        while node is not None:
+            out.append(id(node))
+            node = node.parent
+        return out[::-1]
+
+    wanted = path(reference)
+
+    def shared(candidate: SceneObject) -> int:
+        count = 0
+        for a, b in zip(wanted, path(candidate)):
+            if a != b:
+                break
+            count += 1
+        return count
+
+    return max(candidates, key=shared)
 
 
 # ---------------------------------------------------------------------- curve evaluation

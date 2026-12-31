@@ -159,6 +159,7 @@ def add_shape_keys(obj: bpy.types.Object, source: Mesh, conv: AxisConversion) ->
             names.append(None)
             continue
         block = obj.shape_key_add(name=key.name[:63], from_mix=False)
+        block.value = 0.0        # Blender adds keys at full strength; the animation raises them when wanted
         block.points.foreach_set("co", conv.points(points).astype(np.float32).ravel())
         names.append(block.name)
     return names

@@ -88,6 +88,8 @@ def _indices(d, lo, hi, nnodes, count):
 def read(st, polymsh, mesh):
     """UV sets of a frozen mesh: [UVSet], in the order Softimage lists the projections."""
     nnodes = sum(len(p) for p in mesh.polygons)
+    if not nnodes:
+        return []
     nodes = getattr(mesh, "nodes", None)
     if nodes is None:                            # nodes in polygon order (2015 scenes)
         nodes, n = [], 0

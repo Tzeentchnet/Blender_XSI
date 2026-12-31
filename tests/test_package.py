@@ -23,6 +23,11 @@ class PackageTests(unittest.TestCase):
         self.assertIn("def register()", source)
         self.assertIn("def unregister()", source)
 
+    def test_versions_agree(self):
+        manifest = re.search(r'(?m)^version\s*=\s*"([\d.]+)"$', (PACKAGE / "blender_manifest.toml").read_text())
+        source = re.search(r'"version": \(([\d, ]+)\)', (PACKAGE / "__init__.py").read_text())
+        self.assertEqual(manifest.group(1), source.group(1).replace(", ", "."))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -7,8 +7,10 @@ only partly known, so the parser relies on reliable anchors and skips what it do
 
 * every object is a sized block  03 <u32 size> 03 <handle:cnum> <class:u16> <pbase:u16> ...
 * parameters are records  <lead> <id:u16> [<x>] [<vartype:u16> <value>]
-* references to other objects are  03 <u32 size> 06 <kind:cnum> <handle:cnum> <class:u16>
-  (kind is a per-session number, e.g. e4 2b in one Softimage session and e3 2e in another)
+* references to other objects are  03 <u32 size> 06 <owner:cnum> <handle:cnum> <class:u16>
+  (owner identifies the model whose stream holds the object, so it is the same in all `06` references of a
+  stream; the number differs from file to file)
+* references into another model's stream have 0E in place of 06, and that model's owner number
 * a class definition "05 00 01 00 POT 1010 ..." (tags are stored byte-reversed) follows the first reference to a new class
 * class and parameter ids index the stream's GUID table (TLShell/Objects/<model>/GUIDS)
 """
@@ -75,13 +77,15 @@ def value(d, p, vt):
         return cnum(d, p)
     if base in (VT_LPWSTR, VT_BSTR):
         n, p = cnum(d, p)
+        if p + 2 * n > len(d):
+            raise Lost("string at %d runs past the end" % p)
         return d[p:p + 2 * n].decode("utf-16-le", "replace"), p + 2 * n
     if base == VT_UNKNOWN:  # embedded COM object: CLSID + persisted chunk + 06-sized block
         q = p + 16
         if not TAG.match(d, q):
             raise Lost("VT_UNKNOWN without chunk at %d" % p)
         q += 12 + struct.unpack_from("<I", d, q + 8)[0]
-        if d[q] == 6:
+        if q < len(d) and d[q] == 6:
             q += 5 + struct.unpack_from("<I", d, q + 1)[0]
         return ("com", str(uuid.UUID(bytes_le=d[p:p + 16]))), q
     raise Lost("vartype %04x at %d" % (vt, p))
@@ -158,8 +162,8 @@ def _resync(d, p, end, out):
 
 # ---------------------------------------------------------------- objects -------------------------
 def _ref_re(om):
-    """References: <om> <u32 size> 06 ..., om being the stream's object block marker (detect_markers)."""
-    return re.compile(re.escape(bytes([om])) + rb"[\x05-\x0b]\x00\x00\x00\x06", re.S)  # validated by read_ref()
+    """References: <om> <u32 size> 06|0E ..., om being the stream's object block marker (detect_markers)."""
+    return re.compile(re.escape(bytes([om])) + rb"[\x05-\x0b]\x00\x00\x00[\x06\x0e]", re.S)  # validated by read_ref()
 
 
 def _obj_re(om):
@@ -173,9 +177,10 @@ CLASSDEF = re.compile(rb"\x05\x00\x01\x00POT [0-9]010", re.S)  # the "TOP " tag 
 
 class Obj:
     """One serialized object. `params` maps definition id -> value (first occurrence wins);
-    `plist` keeps the decoded records in order."""
-    __slots__ = ("handle", "cls", "pbase", "start", "end", "body", "params", "plist", "refs", "children",
-                 "parent", "complete", "preamble")
+    `plist` keeps the decoded records in order. `refs` lists (handle, class, position) of the references to
+    objects of the same stream, `external` (owner, handle, position) of those into other models' streams."""
+    __slots__ = ("handle", "cls", "pbase", "start", "end", "body", "params", "plist", "refs", "external",
+                 "children", "parent", "complete", "preamble")
 
     def __repr__(self):
         return "<Obj h=%d cls=%#x pbase=%#x params=%d refs=%d>" % (
@@ -200,7 +205,7 @@ def _object_at(d, p, end, om=3):
     o = Obj()
     o.handle, o.cls, o.pbase = h, cls, pbase
     o.start, o.end, o.body = p, p + 5 + size, q + 4
-    o.params, o.plist, o.refs, o.children, o.parent = {}, [], [], [], None
+    o.params, o.plist, o.refs, o.external, o.children, o.parent = {}, [], [], [], [], None
     o.complete, o.preamble = False, b""
     return o
 
@@ -266,22 +271,28 @@ def _decode_object(d, o, ref_re=REF, param_marker=1):
     for lo, hi in gaps:
         for m in ref_re.finditer(d, lo, hi):
             ref = read_ref(d, m.start())
-            if ref:
-                o.refs.append((ref[0], ref[1], m.start()))
+            if ref is None:
+                continue
+            handle, cls, owner = ref
+            if d[m.start() + 5] == 0x06:
+                o.refs.append((handle, cls, m.start()))
+            else:
+                o.external.append((owner, handle, m.start()))
 
 
 def read_ref(d, p):
-    """03 <u32 size> 06 <kind cnum> <handle cnum> <class u16>, with size matching the payload."""
+    """03 <u32 size> 06|0E <owner cnum> <handle cnum> <class u16>, with size matching the payload.
+    Returns (handle, class, owner) or None."""
     try:
         size = struct.unpack_from("<I", d, p + 1)[0]
-        _kind, q = cnum(d, p + 6)
+        owner, q = cnum(d, p + 6)
         h, q = cnum(d, q)
         cls = struct.unpack_from("<H", d, q)[0]
     except (Lost, IndexError, struct.error):
         return None
     if q + 2 != p + 5 + size:
         return None
-    return h, cls
+    return h, cls, owner
 
 
 def read_classdefs(d, refs_by_pos):
@@ -387,6 +398,9 @@ class ObjectStream:
         for o in self.objects:
             _decode_object(data, o, ref_re, max(1, om - 2))
         self.by_handle = {o.handle: o for o in self.objects}
+        # The number by which other streams refer to this one (None when nothing in it is referenced).
+        first = next((pos for o in self.objects for _handle, _cls, pos in o.refs), None)
+        self.owner = cnum(data, first + 6)[0] if first is not None else None
         refs_by_pos = {}
         for o in self.objects:
             for h, cls, pos in o.refs:

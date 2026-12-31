@@ -1,13 +1,15 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""dotXSI (text) reader: converts dotXSI 3.0 - 6.0 templates into the `model` scene description.
+"""dotXSI reader: converts dotXSI 1.0 - 6.0 templates into the `model` scene description.
 
 Parsing is done by `dotxsi_parser` (structure only, lazy values). This module interprets templates:
 
 * scene info (SI_FileInfo, SI_Scene, SI_CoordinateSystem, SI_Angle, SI_Ambience)
 * materials (SI_Material + SI_Texture2D from 3.0, XSI_Material + XSI_Shader from 3.5+) and images
 * models, nulls, IK roots/joints/effectors, transforms, base poses, visibility, custom parameter sets
-* polygon meshes (SI_PolygonList, SI_TriangleList, XSI_PolygonList), shapes in ORDERED and INDEXED
-  layout, clusters, shape animation (SI_ShapeAnimation + its SHPANIM F-curve)
+* polygon meshes (SI_PolygonList, SI_TriangleList, XSI_PolygonList, XSI_TriangleList), shapes in ORDERED
+  and INDEXED layout, clusters, shape animation (SI_ShapeAnimation + its SHPANIM F-curve)
+* dotXSI 6.0 (Crosswalk) shapes with named attribute lists, interleaved polygon lists and transform
+  stacks (XSI_Polymatricks), and the dotXSI 1.x Frame / Mesh templates
 * F-curves (SI_FCurve) anywhere in the file, including XSI_Mixer / XSI_Action clips
 * envelopes (SI_EnvelopeList / SI_Envelope)
 """
@@ -22,15 +24,18 @@ from typing import Iterable
 
 import numpy as np
 
+from . import convert
 from .dotxsi_parser import (
     DotXSIError,
     Element,
     Header,
     QuotedStr,
     decode_body,
+    decompress_body,
     header_from_line,
     iter_elements,
     read_header,
+    split_header,
     split_text,
 )
 from .model import (
@@ -40,11 +45,14 @@ from .model import (
     Light,
     Material,
     Mesh,
+    NameIndex,
     Scene,
     SceneObject,
     ShapeKey,
     TextureLayer,
     Transform,
+    TransformOp,
+    nearest,
 )
 
 __all__ = ["DotXSIError", "Header", "load", "loads", "read_header"]
@@ -53,13 +61,14 @@ __all__ = ["DotXSIError", "Header", "load", "loads", "read_header"]
 # ---------------------------------------------------------------------- entry points
 def load(path) -> Scene:
     source = Path(path)
-    data = source.read_bytes()
-    first_break = data.find(b"\n")
-    header = header_from_line((data if first_break < 0 else data[:first_break]).rstrip(b"\r\n"))
-    if first_break < 0:
+    first, body = split_header(source.read_bytes())
+    header = header_from_line(first)
+    if body is None:
         raise DotXSIError("The dotXSI file contains a header but no body.")
     warnings: list[str] = []
-    text = decode_body(data[first_break + 1:], warnings)
+    if header.encoding == "bin":
+        body = decompress_body(body)
+    text = decode_body(body, warnings)
     return _Converter(source, header, warnings).run(iter_elements(text, line_offset=1))
 
 
@@ -88,6 +97,18 @@ def short_name(name: str) -> str:
 def same_name(left: str, right: str) -> bool:
     a, b = clean_name(left).casefold(), clean_name(right).casefold()
     return a == b or a.rsplit(".", 1)[-1] == b.rsplit(".", 1)[-1]
+
+
+def _frame_name(name: str) -> str:
+    """dotXSI 1.x prefixes frames with "frm-"."""
+    value = clean_name(name)
+    return value[4:] if value[:4].casefold() == "frm-" else value
+
+
+_MESH_TEMPLATES = ("SI_Mesh", "XSI_Mesh")
+_CAMERA_TEMPLATES = ("SI_Camera", "XSI_Camera")
+_LIGHT_TEMPLATES = ("SI_Light", "XSI_Light")
+_STACK_KINDS = {"XSI_Translate": "TRANSLATE", "XSI_Rotate": "ROTATE", "XSI_Scale": "SCALE"}
 
 
 # ---------------------------------------------------------------------- channels
@@ -147,7 +168,7 @@ class _Converter:
             warnings=warnings,
         )
         self.envelopes: list[Element] = []
-        self.curves: list[AnimationCurve] = []
+        self.curves: list[tuple[AnimationCurve, SceneObject | None]] = []
         self.actions: dict[str, Action] = {}
         self.shape_animations: list[tuple[SceneObject, Element]] = []
         self.unknown: dict[str, int] = defaultdict(int)
@@ -179,6 +200,8 @@ class _Converter:
                 self._read_image_library(element)
             elif template in {"SI_Model", "XSI_Model"}:
                 scene.objects.append(self._read_model(element))
+            elif template in {"Frame", "Mesh"}:
+                scene.objects.append(self._read_frame(element))
             elif template in {"SI_Light", "XSI_Light"}:
                 scene.objects.append(self._light_object(element))
             elif template in {"SI_Camera", "XSI_Camera"}:
@@ -307,14 +330,7 @@ class _Converter:
 
     def _read_xsi_material(self, element: Element) -> Material:
         shaders = element.children_of("XSI_Shader")
-        surface = next(
-            (
-                shader for shader in shaders
-                if not any(word in (shader.name + " " + _progid(shader)).lower()
-                           for word in ("image", "texture", "bump", "txt2d", "projection"))
-            ),
-            shaders[0] if shaders else None,
-        )
+        surface = _surface_shader(element, shaders)
         params = _shader_parameters(surface)
         progid = _progid(surface) if surface else ""
         diffuse = _color(params, "diffuse", (0.8, 0.8, 0.8, 1.0))
@@ -328,6 +344,8 @@ class _Converter:
         )
         transparency = _color(params, "transparency", (0.0, 0.0, 0.0, 0.0))
         alpha = max(0.0, min(1.0, 1.0 - max(transparency[:3])))
+        if _number(params.get("refract_inuse"), 1.0) == 0.0:
+            alpha = 1.0    # the transparency section of the shader is switched off
         emission = _color(params, "incandescence", (0.0, 0.0, 0.0, 1.0))[:3]
         material = Material(
             name=element.name or "Material",
@@ -338,21 +356,12 @@ class _Converter:
             metallic=max(0.0, min(1.0, _number(params.get("metallic"), 0.0))),
             alpha=alpha,
             emission=emission,  # type: ignore[arg-type]
-            emission_strength=_number(params.get("inc_inten"), 0.0),
+            emission_strength=_number(params.get("inc_inten"), 1.0 if max(emission) > 0.0 else 0.0),
             shading_model="CONSTANT" if "constant" in progid.lower() else "PHONG",
             parameters=params,
         )
-        for shader in shaders:
-            image_params = _shader_parameters(shader)
-            candidate = image_params.get("tex") or image_params.get("Texture")
-            if isinstance(candidate, str) and candidate:
-                layer = TextureLayer(image=candidate)
-                uv = image_params.get("tspace_id")
-                if isinstance(uv, str) and uv:
-                    layer.uv_set = uv
-                material.textures.append(layer)
-        if material.textures:
-            material.image = material.textures[0].image
+        material.textures = _texture_layers(shaders, surface)
+        material.image = next((t.image for t in material.textures if t.role == "DIFFUSE"), None)
         return material
 
     def _read_image_library(self, library: Element) -> None:
@@ -371,6 +380,11 @@ class _Converter:
     def _read_model(self, element: Element) -> SceneObject:
         obj = SceneObject(name=clean_name(element.name) or "Model", source_template=element.template)
         light_element = None
+        # A node carries one mesh, camera or light. Scene roots may list several: those become children.
+        contents = element.children_of(*_MESH_TEMPLATES, *_CAMERA_TEMPLATES, *_LIGHT_TEMPLATES)
+        own = contents[0] if len(contents) == 1 else next(
+            (child for child in contents if child.template in _MESH_TEMPLATES), None
+        )
         for child in element.children:
             template = child.template
             if template == "SI_Transform":
@@ -393,7 +407,12 @@ class _Converter:
                 obj.properties["softimage_material_propagation"] = propagation
                 if propagation == "INHERITED":
                     obj.material = None
-            elif template in {"SI_Mesh", "XSI_Mesh"}:
+            elif template in (*_MESH_TEMPLATES, *_CAMERA_TEMPLATES, *_LIGHT_TEMPLATES) and child is not own:
+                extra = self._content_object(child, obj)
+                obj.children.append(extra)
+                self._collect_nested_curves(child, extra)
+                continue
+            elif template in _MESH_TEMPLATES:
                 obj.kind = "MESH"
                 obj.mesh = self._read_mesh(child, obj)
             elif template in {"SI_Camera", "XSI_Camera"}:
@@ -419,9 +438,9 @@ class _Converter:
                 if child.name:
                     obj.name = clean_name(child.name)
             elif template == "SI_FCurve":
-                self._collect_curve(child, "", owner=obj)
+                self._collect_curve(child, "", obj)
             elif template in {"XSI_Mixer", "XSI_Action"}:
-                self._collect_mixer(child)
+                self._collect_mixer(child, obj)
             elif template == "XSI_CustomPSet":
                 self._read_custom_pset(child, obj)
             elif template == "SI_Cluster":
@@ -430,9 +449,38 @@ class _Converter:
                 obj.properties["softimage_instance_of"] = str(child.tokens[0]) if child.tokens else ""
             else:
                 self.unknown[template] += 1
+            if template not in {"SI_Model", "XSI_Model", "SI_FCurve", "XSI_Mixer", "XSI_Action"}:
+                self._collect_nested_curves(child, obj)
         if light_element is not None and obj.transform == Transform():
             self._light_orientation(light_element, obj)
         return obj
+
+    def _content_object(self, element: Element, owner: SceneObject) -> SceneObject:
+        """An additional mesh, camera or light of a node, as an object of its own."""
+        if element.template in _CAMERA_TEMPLATES:
+            obj = self._camera_object(element)
+        elif element.template in _LIGHT_TEMPLATES:
+            obj = self._light_object(element)
+        else:
+            obj = SceneObject(name=clean_name(element.name) or owner.name, kind="MESH",
+                              source_template=element.template, material=owner.material)
+            obj.mesh = self._read_mesh(element, obj)
+        obj.visible = owner.visible
+        return obj
+
+    def _collect_nested_curves(self, element: Element, owner: SceneObject) -> None:
+        """F-curves written inside the template they animate (dotXSI 5.0+: SI_Visibility, XSI_Transform
+        and the steps of its XSI_Polymatricks)."""
+        for child in element.children:
+            if child.template == "SI_FCurve":
+                self._collect_curve(child, "", owner)
+            elif child.template == "XSI_Polymatricks":
+                steps = [step for step in child.children if step.template in _STACK_KINDS]
+                for number, step in enumerate(steps):
+                    for curve in step.children_of("SI_FCurve"):
+                        self._collect_curve(curve, "", owner, (number, _STACK_KINDS[step.template]))
+            else:
+                self._collect_nested_curves(child, owner)
 
     def _read_transform(self, element: Element) -> Transform:
         tokens = element.tokens
@@ -447,6 +495,7 @@ class _Converter:
                 rotation=tuple(self._deg(v) for v in _vec3(element, 3, "rotation")),  # type: ignore[arg-type]
                 scale=_vec3(element, 7, "scale"),
                 rotation_order=_rotation_order(values[6]),
+                stack=self._read_stack(element.child("XSI_Polymatricks")),
             )
         if element.template == "XSI_BasePose":
             if len(tokens) < 9:
@@ -467,6 +516,106 @@ class _Converter:
             rotation=tuple(self._deg(v) for v in _vec3(element, 3, "rotation")),  # type: ignore[arg-type]
             position=_vec3(element, 6, "position"),
         )
+
+    def _read_stack(self, element: Element | None) -> list[TransformOp]:
+        """XSI_Polymatricks: the ordered steps of a Maya transform (pivots, joint orientation, ...)."""
+        stack = []
+        for step in element.children if element is not None else ():
+            kind = _STACK_KINDS.get(step.template)
+            if kind is None:
+                self.unknown[step.template] += 1
+                continue
+            values = step.floats(0, 4 if kind == "ROTATE" else 3, "transform step").tolist()
+            if kind == "ROTATE":
+                values[3] = self._deg(values[3])
+            stack.append(TransformOp(kind, step.name, tuple(values)))
+        return stack
+
+    # .................................................................. dotXSI 1.x
+    def _read_frame(self, element: Element) -> SceneObject:
+        """dotXSI 1.x Frame { FrameTransformMatrix, Mesh, child Frames } or a Mesh of its own."""
+        obj = SceneObject(name=_frame_name(element.name) or element.template, source_template=element.template)
+        if element.template == "Mesh":
+            obj.kind, obj.mesh = "MESH", self._read_frame_mesh(element, obj.name)
+            return obj
+        for child in element.children:
+            if child.template == "FrameTransformMatrix":
+                rows = child.floats(0, 16, "frame matrix").reshape(4, 4)   # row vectors
+                obj.transform = Transform(matrix=tuple(map(tuple, rows.T.tolist())))  # type: ignore[arg-type]
+            elif child.template == "Mesh" and obj.mesh is None:
+                obj.kind, obj.mesh = "MESH", self._read_frame_mesh(child, obj.name)
+            elif child.template in {"Frame", "Mesh"}:
+                obj.children.append(self._read_frame(child))
+            elif child.template in (*_LIGHT_TEMPLATES, *_CAMERA_TEMPLATES):
+                obj.children.append(self._content_object(child, obj))
+            else:
+                self.unknown[child.template] += 1
+        return obj
+
+    def _read_frame_mesh(self, element: Element, name: str) -> Mesh:
+        """dotXSI 1.x Mesh: point count, points, polygon count, polygons (size, indices); materials in a
+        MeshMaterialList; per-polygon normal and UV indices in SI_MeshNormals / SI_MeshTextureCoords."""
+        count = element.integer(0, "point count")
+        mesh = Mesh(points=element.floats(1, count * 3, "mesh points").reshape(count, 3))
+        builder = _MeshBuilder(self, mesh, {}, {})
+        cursor = 1 + count * 3
+        if cursor < len(element.tokens):
+            sizes, corners = _indexed_faces(element, cursor, None)
+        else:
+            sizes = corners = np.zeros(0, np.int64)
+        attributes = []
+        for child in element.children:
+            if child.template in {"SI_MeshNormals", "MeshNormals"}:
+                key, arity = "NORMAL", 3
+            elif child.template in {"SI_MeshTextureCoords", "MeshTextureCoords"}:
+                key, arity = "TEXCOORD:UVMap", 2
+            else:
+                if child.template != "MeshMaterialList":
+                    self.unknown[child.template] += 1
+                continue
+            entries = child.integer(0, "entry count")
+            builder.named[child.template.casefold()] = (
+                key, child.floats(1, entries * arity, child.template).reshape(entries, arity)
+            )
+            cursor = 1 + entries * arity
+            if cursor < len(child.tokens):
+                own_sizes, indices = _indexed_faces(child, cursor, sizes)
+            else:
+                own_sizes, indices = sizes, corners      # one entry per point
+            if not np.array_equal(own_sizes, sizes):
+                self.scene.warnings.append(
+                    f"{name}: {child.template} does not match the polygons of the mesh; skipped."
+                )
+                continue
+            attributes.append((child.template, indices))
+        material_list = element.child("MeshMaterialList")
+        faces = self._frame_materials(material_list, len(sizes), name)
+        for number in np.unique(faces) if len(faces) else ():
+            chosen = faces == number
+            corner_mask = np.repeat(chosen, sizes)
+            material = f"{name}_Material{number + 1}" if material_list is not None else ""
+            builder.add(element, sizes[chosen], corners[corner_mask], material,
+                        [(label, indices[corner_mask]) for label, indices in attributes], "Mesh")
+        builder.finish()
+        return mesh
+
+    def _frame_materials(self, element: Element | None, face_count: int, name: str) -> np.ndarray:
+        """Reads the materials of a MeshMaterialList and returns the material number of each polygon."""
+        faces = np.zeros(face_count, dtype=np.int64)
+        if element is None or len(element.tokens) < 2:
+            return faces
+        materials = element.children_of("SI_Material")
+        for number, child in enumerate(materials):
+            material = self._read_legacy_material(child)
+            material.name = f"{name}_Material{number + 1}"
+            self.scene.materials[material.name] = material
+        indices = element.ints(2, element.integer(1, "face count"), "material index")
+        if len(indices) == 1:
+            faces[:] = indices[0]
+        else:
+            count = min(face_count, len(indices))
+            faces[:count] = indices[:count]
+        return np.clip(faces, 0, max(0, len(materials) - 1))
 
     def _read_custom_pset(self, element: Element, obj: SceneObject) -> None:
         values = element.values
@@ -520,21 +669,24 @@ class _Converter:
     def _read_mesh(self, element: Element, owner: SceneObject) -> Mesh:
         layers: dict[str, np.ndarray] = {}
         uv_names: dict[str, str] = {}
+        named: dict[str, tuple[str | None, np.ndarray]] = {}
         shape = element.child("SI_Shape")
         if shape is not None:
             layers, uv_names = self._read_shape(shape)
         else:
             xsi_shape = element.child("XSI_Shape")
             if xsi_shape is not None:
-                layers = self._read_xsi_shape(xsi_shape)
+                layers, named = self._read_xsi_shape(xsi_shape)
         positions = layers.get("POSITION")
         mesh = Mesh(points=positions if positions is not None else np.zeros((0, 3)))
         builder = _MeshBuilder(self, mesh, layers, uv_names)
+        builder.named = named
+        builder.read_vertices(element.child("XSI_VertexList"))
         for child in element.children:
             template = child.template
             if template in {"SI_PolygonList", "XSI_PolygonList"}:
                 builder.add_polygon_list(child)
-            elif template == "SI_TriangleList":
+            elif template in {"SI_TriangleList", "XSI_TriangleList"}:
                 builder.add_triangle_list(child)
             elif template in {"SI_TriStrip", "SI_TriangleStripList", "XSI_TriangleStripList"}:
                 builder.add_triangle_strips(child)
@@ -542,7 +694,7 @@ class _Converter:
                 self.shape_animations.append((owner, child))
             elif template == "SI_Cluster":
                 self._read_cluster(child, owner)
-            elif template not in {"SI_Shape", "XSI_Shape"}:
+            elif template not in {"SI_Shape", "XSI_Shape", "XSI_VertexList", "SI_FCurve"}:
                 self.unknown[template] += 1
         builder.finish()
         if not len(mesh.points):
@@ -585,11 +737,31 @@ class _Converter:
             layers[upper] = data
         return layers, uv_names
 
-    def _read_xsi_shape(self, element: Element) -> dict[str, np.ndarray]:
+    def _read_xsi_shape(
+        self, element: Element
+    ) -> tuple[dict[str, np.ndarray], dict[str, tuple[str | None, np.ndarray]]]:
+        """XSI_Shape: arrays by semantic, and {list name: (attribute key, array)} for the lists of dotXSI
+        5.0+, which polygon lists refer to by name:
+        XSI_SubComponentAttributeList <name> { "TEXCOORD", "FLOAT2", <count>, values }."""
         layers: dict[str, np.ndarray] = {}
+        named: dict[str, tuple[str | None, np.ndarray]] = {}
         for vertex_list in element.children_of("XSI_VertexList", "XSI_SubComponentAttributeList"):
             tokens = vertex_list.tokens
             if len(tokens) < 2 or _is_number(tokens[0]):
+                continue
+            storage = re.fullmatch(r"(?i)[a-z_]+([1-4])?", str(tokens[1]))
+            if storage and len(tokens) > 2:
+                semantic = str(tokens[0]).upper()
+                arity = int(storage.group(1) or 1)
+                count = vertex_list.integer(2, "attribute count")
+                data = vertex_list.floats(3, count * arity, semantic).reshape(count, arity)
+                name = vertex_list.name or semantic
+                key = _attribute_key(semantic)
+                if key is not None and key != "NORMAL":
+                    key = f"{'COLOR' if key.startswith('COLOR') else 'TEXCOORD'}:{name}"
+                named[name.casefold()] = (key, data)
+                named.setdefault(semantic.casefold(), (key, data))
+                layers.setdefault(semantic, data)
                 continue
             semantics = str(tokens[0]).split("|")
             count = vertex_list.integer(1, "vertex count")
@@ -601,7 +773,7 @@ class _Converter:
                     break
                 layers[semantic.upper()] = vertex_list.floats(cursor, required, semantic).reshape(count, arity)
                 cursor += required
-        return layers
+        return layers, named
 
     # .................................................................. cameras / lights
     def _camera_object(self, element: Element) -> SceneObject:
@@ -619,9 +791,12 @@ class _Converter:
                 raise DotXSIError(
                     f"XSI_Camera at line {element.line} has {len(tokens)} values; expected at least 9."
                 )
+            field_of_view = element.number(2, "camera field of view")
+            if element.child("XSI_CameraFocalLength") is not None and 0.0 < field_of_view <= math.pi:
+                field_of_view = math.degrees(field_of_view)     # Crosswalk writes radians
             return Camera(
                 aspect=element.number(1, "camera aspect"),
-                field_of_view=element.number(2, "camera field of view"),
+                field_of_view=field_of_view,
                 fov_type="VERTICAL" if element.integer(3, "camera fov type") == 0 else "HORIZONTAL",
                 projection="ORTHO" if element.integer(4, "camera projection") == 0 else "PERSP",
                 ortho_height=element.number(5, "camera ortho height"),
@@ -651,12 +826,16 @@ class _Converter:
         return obj
 
     def _light_orientation(self, element: Element, obj: SceneObject) -> None:
-        """Infinite (type 3) and directional lights store an orientation instead of an interest."""
+        """Lights without an interest are placed by their node. Infinite (type 3) and directional lights store
+        an orientation instead."""
         light = obj.light
         if light is None or element.template != "SI_Light":
             return
         tokens = element.tokens
-        if light.kind == "SUN" and len(tokens) == 10:
+        if light.target is None and light.position is not None:
+            obj.transform = Transform(position=light.position)
+            light.position = None
+        elif light.kind == "SUN" and len(tokens) == 10:
             orientation = _vec3(element, 7, "light orientation")
             light.target = None
             obj.transform = Transform(
@@ -693,7 +872,7 @@ class _Converter:
         return light
 
     # .................................................................. animation
-    def _collect_mixer(self, element: Element) -> None:
+    def _collect_mixer(self, element: Element, owner: SceneObject | None = None) -> None:
         if element.template == "XSI_Action":
             name = element.name or "Action"
             action = self.actions.setdefault(name, Action(name=name))
@@ -706,26 +885,31 @@ class _Converter:
                     action.start = start * rate if action.start is None else min(action.start, start * rate)
                     action.end = end * rate if action.end is None else max(action.end, end * rate)
             for curve in element.descendants("SI_FCurve"):
-                self._collect_curve(curve, name)
+                self._collect_curve(curve, name, owner)
             return
         for child in element.children:
             if child.template in {"XSI_Action", "XSI_Mixer"}:
-                self._collect_mixer(child)
+                self._collect_mixer(child, owner)
             elif child.template == "SI_FCurve":
-                self._collect_curve(child, element.name or "Mixer")
+                self._collect_curve(child, element.name or "Mixer", owner)
             else:
                 self.unknown[child.template] += 1
 
-    def _collect_curve(self, element: Element, action: str, owner: SceneObject | None = None) -> None:
-        for curve in self._read_fcurve(element):
+    def _collect_curve(self, element: Element, action: str, owner: SceneObject | None = None,
+                       step: tuple[int, str] | None = None) -> None:
+        """Read one SI_FCurve. `owner` is the node it is written in, `step` the (number, kind) of the
+        transform-stack step it animates."""
+        for component, curve in enumerate(self._read_fcurve(element, step)):
             curve.action = action
-            if owner is not None and (not curve.target or same_name(curve.target, owner.name)):
-                curve.target = owner.name
-            self.curves.append(curve)
+            if step is not None:
+                curve.prop, curve.op = "stack", step[0]
+                axis = curve.channel.strip()[-1:].upper()
+                curve.index = 3 if step[1] == "ROTATE" else _COMPONENT.get(axis, component)
+            self.curves.append((curve, owner))
             if action:
                 self.actions.setdefault(action, Action(name=action)).curves.append(curve)
 
-    def _read_fcurve(self, element: Element) -> list[AnimationCurve]:
+    def _read_fcurve(self, element: Element, step: tuple[int, str] | None = None) -> list[AnimationCurve]:
         """SI_FCurve: object, parameter, interpolation, number of curves, values per key (frame excluded),
         number of keys, keys. CUBIC keys: value, in (dx, dy), out (dx, dy) relative to the key; HERMITE
         keys: value, in slope, out slope."""
@@ -734,8 +918,14 @@ class _Converter:
             raise DotXSIError(
                 f"SI_FCurve at line {element.line} has {len(tokens)} values; expected at least 6."
             )
+        for child in element.children:
+            self.unknown[child.template] += 1
         target = clean_name(str(tokens[0]))
         channel = str(tokens[1])
+        if target in {"", "0", "1"}:
+            # Mixer curves may only name the object in the parameter: "1", "Bone.kine.local.rotx".
+            named = re.match(r"(?i)(.+?)\.kine\.", channel)
+            target = clean_name(named.group(1)) if named else ""
         interpolation = str(tokens[2]).upper()
         curve_count = max(1, element.integer(3, "curve count"))
         per_curve = max(1, element.integer(4, "values per key"))
@@ -774,34 +964,74 @@ class _Converter:
                 curve.handles_left, curve.handles_right = _hermite_handles(
                     frames, values, table[:, base + 1], table[:, base + 2]
                 )
-            if prop == "rotation" and self.scene.angles_in_radians:
+            rotates = prop == "rotation" or (step is not None and step[1] == "ROTATE")
+            if rotates and self.scene.angles_in_radians:
                 _scale_curve(curve, 180.0 / math.pi)
             curves.append(curve)
         return curves
 
     def _assign_curves(self) -> None:
-        by_name: dict[str, SceneObject] = {}
-        by_short: dict[str, SceneObject] = {}
-        for obj in self.scene.walk():
-            by_name.setdefault(obj.name.casefold(), obj)
-            by_short.setdefault(obj.name.rsplit(".", 1)[-1].casefold(), obj)
+        index = NameIndex((obj.name, obj) for obj in self.scene.walk())
         missing: dict[str, int] = defaultdict(int)
         unsupported: dict[str, int] = defaultdict(int)
-        for curve in self.curves:
-            key = clean_name(curve.target).casefold()
-            target = by_name.get(key) or by_short.get(key.rsplit(".", 1)[-1])
+        assigned: dict[tuple, AnimationCurve] = {}
+        repeated = 0
+        for curve, owner in self.curves:
+            candidates = index.find_all(curve.target) if curve.target else []
+            if owner is not None and (not curve.target or any(owner is node for node in candidates)):
+                target = owner
+            else:
+                target = candidates[0] if candidates else None
             if target is None:
-                missing[curve.target] += 1
+                missing[curve.target or curve.channel] += 1
                 continue
             if curve.prop is None:
                 unsupported[curve.channel.rsplit(".", 1)[-1]] += 1
+            else:
+                key = (id(target), curve.action, curve.prop, curve.op, curve.index)
+                previous = assigned.get(key)
+                if previous is not None:
+                    repeated += 1
+                    target.animation[:] = [other for other in target.animation if other is not previous]
+                assigned[key] = curve
+            curve.target = target.name
             target.animation.append(curve)
+        for obj in self.scene.walk():
+            if obj.transform.stack:
+                self._simplify_stack(obj)
+        if repeated:
+            self.scene.warnings.append(f"{repeated} F-curve(s) repeat a channel; the last one was used.")
         for name, count in missing.items():
             self.scene.warnings.append(
                 f"Animation target {name!r} was not found; skipped {count} F-curve(s)."
             )
         for channel, count in unsupported.items():
             self.scene.warnings.append(f"Skipped {count} F-curve(s) on unsupported parameter {channel!r}.")
+
+    def _simplify_stack(self, obj: SceneObject) -> None:
+        """Drop a static transform stack that equals the plain transform; otherwise let plain transform
+        curves drive the step of the same name."""
+        transform = obj.transform
+        curves = [c for c in obj.animation if c.prop in {"location", "rotation", "scale", "stack"}]
+        if not curves:
+            plain = convert.transform_matrix(transform.position, transform.rotation, transform.scale,
+                                             transform.rotation_order)
+            if np.allclose(convert.local_matrix(transform), plain, atol=1e-4):
+                transform.stack = []
+            return
+        steps = {step.name.casefold(): number for number, step in enumerate(transform.stack)}
+        for curve in curves:
+            if curve.prop == "stack":
+                continue
+            name = {"location": "translate", "scale": "scale"}.get(curve.prop, "rotation" + "xyz"[curve.index])
+            if name not in steps:
+                curve.prop = None
+                self.scene.warnings.append(
+                    f"{obj.name}: {curve.channel} has no matching transform step; skipped."
+                )
+                continue
+            curve.index = 3 if curve.prop == "rotation" else curve.index
+            curve.prop, curve.op = "stack", steps[name]
 
     def _assign_shape_animation(self) -> None:
         for owner, element in self.shape_animations:
@@ -835,6 +1065,8 @@ class _Converter:
         if not self.envelopes:
             return
         objects = list(self.scene.walk())
+        meshes = NameIndex((obj.name, obj) for obj in objects if obj.mesh is not None)
+        nodes = NameIndex((obj.name, obj) for obj in objects)
         parsed = []
         largest = 0.0
         for envelope in self.envelopes:
@@ -851,15 +1083,19 @@ class _Converter:
             largest = max(largest, float(table[:, 1].max()) if count else 0.0)
             parsed.append((target_name, deformer, table))
         percent = largest > 1.0 + 1e-6
-        deformers: set[str] = set()
+        lost: set[str] = set()
         for target_name, deformer, table in parsed:
-            target = next(
-                (obj for obj in objects if obj.mesh is not None and same_name(obj.name, target_name)),
-                None,
-            )
+            target = meshes.find(target_name)
             if target is None:
                 self.scene.warnings.append(f"Envelope target {target_name!r} was not found.")
                 continue
+            node = nearest(nodes.find_all(deformer), target)
+            if node is None:
+                lost.add(deformer)
+            else:
+                deformer = node.name
+                node.bone_role = node.bone_role or "DEFORMER"
+                target.mesh.envelope_nodes.setdefault(deformer, node)
             vertices = table[:, 0].astype(np.int64)
             weights = table[:, 1] / (100.0 if percent else 1.0)
             valid = (vertices >= 0) & (vertices < len(target.mesh.points))
@@ -869,10 +1105,9 @@ class _Converter:
                 vertices = np.concatenate((old[0], vertices))
                 weights = np.concatenate((old[1], weights))
             target.mesh.envelope_weights[deformer] = (vertices, weights)
-            deformers.add(deformer.casefold())
-        for obj in objects:
-            if obj.name.casefold() in deformers and not obj.bone_role:
-                obj.bone_role = "DEFORMER"
+        if lost:
+            shown = ", ".join(repr(name) for name in sorted(lost)[:8])
+            self.scene.warnings.append(f"{len(lost)} envelope deformer(s) were not found: {shown}.")
 
     def _warn_incomplete_export(self) -> None:
         """Report source data that cannot be reconstructed by Blender-side fallbacks."""
@@ -917,12 +1152,38 @@ _LAYER_ARITY = {"POSITION": 3, "NORMAL": 3, "TANGENT": 3, "BINORMAL": 3, "COLOR"
 
 def _semantic_arity(semantic: str) -> int:
     upper = semantic.upper()
-    if upper.startswith("TEX_COORD") or upper.startswith("UV"):
+    if upper.startswith(("TEX_COORD", "TEXCOORD", "UV")):
         return 2
     for key, arity in _LAYER_ARITY.items():
         if upper.startswith(key):
             return arity
     return 1
+
+
+def _attribute_key(upper: str) -> str | None:
+    if upper.startswith("NORMAL"):
+        return "NORMAL"
+    if upper.startswith(("TEX_COORD", "TEXCOORD", "UV", "COLOR")):
+        return upper
+    return None
+
+
+def _indexed_faces(element: Element, cursor: int, expected: np.ndarray | None) -> tuple[np.ndarray, np.ndarray]:
+    """Sizes and indices of a dotXSI 1.x face list: <count>, then per face <size>, <indices>. Attribute
+    lists (`expected` = the polygon sizes of the mesh) may also write the face number before each size."""
+    values = element.ints(cursor, len(element.tokens) - cursor, "face index").tolist()
+    count = values[0]
+    numbered = expected is not None and len(values) == 1 + 2 * count + int(expected[:count].sum())
+    sizes, indices, position = [], [], 1
+    for _ in range(count):
+        position += numbered
+        if position >= len(values) or values[position] < 0 or position + values[position] >= len(values):
+            raise DotXSIError(f"{element.template} at line {element.line} has a truncated face list.")
+        size = values[position]
+        sizes.append(size)
+        indices.extend(values[position + 1:position + 1 + size])
+        position += 1 + size
+    return np.array(sizes, dtype=np.int64), np.array(indices, dtype=np.int64)
 
 
 class _MeshBuilder:
@@ -932,6 +1193,9 @@ class _MeshBuilder:
         self.mesh = mesh
         self.layers = layers
         self.uv_names = uv_names
+        self.named: dict[str, tuple[str | None, np.ndarray]] = {}    # attribute lists found by name
+        self.vertex_columns: list[str] = []
+        self.vertices: np.ndarray | None = None                      # (V, columns) of XSI_VertexList
         self.sizes: list[np.ndarray] = []
         self.corners: list[np.ndarray] = []
         self.materials: list[np.ndarray] = []
@@ -964,7 +1228,25 @@ class _MeshBuilder:
 
     def _append(self, element: Element, sizes: np.ndarray, corners: np.ndarray, material: str,
                 information: str, cursor: int, what: str) -> None:
-        corner_count = len(corners)
+        """Add polygons whose attribute indices follow each other in the order of `information`."""
+        attributes = []
+        for semantic in filter(None, information.split("|")):
+            if cursor + len(corners) > len(element.tokens):
+                self.converter.scene.warnings.append(
+                    f"{element.name or element.template}: missing {semantic} corner indices."
+                )
+                break
+            attributes.append((semantic, element.ints(cursor, len(corners), f"{semantic} index")))
+            cursor += len(corners)
+        self.add(element, sizes, corners, material, attributes, what)
+
+    def _resolve(self, name: str) -> tuple[str | None, np.ndarray | None]:
+        """(attribute key, array) a polygon list means by `name`."""
+        named = self.named.get(name.casefold())
+        return named if named is not None else (_attribute_key(name.upper()), self.layers.get(name.upper()))
+
+    def add(self, element: Element, sizes: np.ndarray, corners: np.ndarray, material: str,
+            attributes: list[tuple[str, np.ndarray]], what: str) -> None:
         keep = self._valid_polygons(element, sizes, corners, what)
         if keep is not None:
             polygon_starts = np.concatenate(([0], np.cumsum(sizes)[:-1]))
@@ -973,27 +1255,17 @@ class _MeshBuilder:
         self.sizes.append(sizes.astype(np.int32))
         self.corners.append(corners.astype(np.int32))
         self.materials.append(np.full(len(sizes), self._material_slot(material), dtype=np.int32))
-        tokens = element.tokens
         seen = set()
-        for semantic in filter(None, information.split("|")):
-            upper = semantic.upper()
-            if cursor + corner_count > len(tokens):
-                self.converter.scene.warnings.append(
-                    f"{element.name or element.template}: missing {semantic} corner indices."
-                )
-                break
-            indices = element.ints(cursor, corner_count, f"{semantic} index")
-            cursor += corner_count
+        for semantic, indices in attributes:
             if keep is not None:
                 indices = indices[keep]
-            source = self.layers.get(upper)
+            key, source = self._resolve(semantic)
             if source is None or (len(indices) and (indices.min() < 0 or indices.max() >= len(source))):
                 self.converter.scene.warnings.append(
                     f"{element.name or element.template}: {semantic} indices could not be resolved."
                 )
                 continue
-            key = self._attribute_key(upper)
-            if key is None:
+            if key is None or key in seen:
                 continue
             seen.add(key)
             self._pad(key)
@@ -1004,23 +1276,72 @@ class _MeshBuilder:
                 self.attributes[key].append(None)
         self.corner_total += len(corners)
 
-    def _attribute_key(self, upper: str) -> str | None:
-        if upper.startswith("NORMAL"):
-            return "NORMAL"
-        if upper.startswith("TEX_COORD") or upper.startswith("UV"):
-            return upper
-        if upper.startswith("COLOR"):
-            return upper
-        return None
-
     def _pad(self, key: str) -> None:
         # Attribute first seen on a later list: earlier lists had none.
         missing = len(self.sizes) - 1 - len(self.attributes[key])
         if missing > 0:
             self.attributes[key].extend([None] * missing)
 
+    def read_vertices(self, element: Element | None) -> None:
+        """XSI_VertexList of a mesh (dotXSI 5.0+): <column count>, column names, <vertex count>, then per
+        vertex one index into each named list. Polygons refer to these vertices."""
+        if element is None or not element.tokens or not _is_number(element.tokens[0]):
+            return
+        columns = element.integer(0, "vertex column count")
+        count = element.integer(1 + columns, "vertex count")
+        self.vertex_columns = [str(name) for name in element.tokens[1:1 + columns]]
+        self.vertices = element.ints(2 + columns, count * columns, "vertex index").reshape(count, columns)
+
+    def _add_interleaved(self, element: Element, triangles: bool) -> None:
+        """dotXSI 5.0+ lists: <attribute count>, attribute names, <material>, [<corner count>],
+        <polygon count>, then per polygon [<size>] and per corner <vertex>, <attribute indices>."""
+        what = "Triangle list" if triangles else "Polygon list"
+        names = [str(name) for name in element.tokens[1:1 + element.integer(0, "attribute count")]]
+        cursor = 1 + len(names)
+        if cursor + (2 if triangles else 3) > len(element.tokens):
+            raise DotXSIError(f"{what} at line {element.line} is truncated.")
+        material = str(element.tokens[cursor])
+        polygon_count = element.integer(cursor + (1 if triangles else 2), "polygon count")
+        cursor += 2 if triangles else 3
+        stride = 1 + len(names)
+        if triangles:
+            sizes = np.full(polygon_count, 3, np.int64)
+            table = element.ints(cursor, polygon_count * 3 * stride, "corner")
+        else:
+            values = element.ints(cursor, len(element.tokens) - cursor, "corner")
+            is_size = np.zeros(len(values), dtype=bool)
+            polygon_sizes = []
+            position = 0
+            for _ in range(polygon_count):
+                size = int(values[position]) if position < len(values) else -1
+                if size < 0 or position + 1 + size * stride > len(values):
+                    raise DotXSIError(f"{what} at line {element.line} is truncated.")
+                polygon_sizes.append(size)
+                is_size[position] = True
+                position += 1 + size * stride
+            sizes = np.array(polygon_sizes, dtype=np.int64)
+            table = values[:position][~is_size[:position]]
+        table = table.reshape(-1, stride)
+        corners = table[:, 0]
+        attributes = [(name, table[:, 1 + column]) for column, name in enumerate(names)]
+        if self.vertices is not None:
+            known = (corners >= 0) & (corners < len(self.vertices))
+            rows = np.where(known, corners, 0)
+            points = np.full(len(corners), -1, np.int64)
+            if len(self.vertices):
+                columns = [name.casefold() for name in self.vertex_columns]
+                position_column = columns.index("position") if "position" in columns else 0
+                points = np.where(known, self.vertices[rows, position_column], -1)
+                attributes.extend((name, self.vertices[rows, column])
+                                  for column, name in enumerate(self.vertex_columns) if column != position_column)
+            corners = points
+        self.add(element, sizes, corners, material, attributes, what)
+
     def add_polygon_list(self, element: Element) -> None:
         tokens = element.tokens
+        if element.template == "XSI_PolygonList" and tokens and _is_number(tokens[0]):
+            self._add_interleaved(element, triangles=False)
+            return
         if len(tokens) < 4:
             raise DotXSIError(
                 f"{element.template} at line {element.line} has fewer than four header values."
@@ -1049,6 +1370,9 @@ class _MeshBuilder:
 
     def add_triangle_list(self, element: Element) -> None:
         tokens = element.tokens
+        if element.template == "XSI_TriangleList":
+            self._add_interleaved(element, triangles=True)
+            return
         if len(tokens) < 3:
             raise DotXSIError(f"SI_TriangleList at line {element.line} has fewer than three header values.")
         triangle_count = element.integer(0, "triangle count")
@@ -1091,8 +1415,7 @@ class _MeshBuilder:
                 break
             indices = element.ints(cursor, count, f"{semantic} index")[expand]
             cursor += count
-            source = self.layers.get(semantic.upper())
-            key = self._attribute_key(semantic.upper())
+            key, source = self._resolve(semantic)
             if source is None or key is None or (len(indices) and indices.max() >= len(source)):
                 continue
             seen.add(key)
@@ -1129,7 +1452,9 @@ class _MeshBuilder:
             elif key.startswith("COLOR"):
                 if data.shape[1] < 4:
                     data = np.column_stack((data, np.ones((len(data), 4 - data.shape[1]))))
-                mesh.color_layers[key if key != "COLOR" else "COLOR"] = data
+                mesh.color_layers[key.partition(":")[2] or key] = data
+            elif ":" in key:
+                mesh.uv_layers[key.partition(":")[2] or "UVMap"] = data[:, :2]
             else:
                 projection = self.uv_names.get(key)
                 name = re.sub(r"^TEX_COORD_?", "", key, flags=re.IGNORECASE)
@@ -1142,6 +1467,12 @@ class _MeshBuilder:
 _PARAM_TYPES = {
     "BOOLEAN", "BYTE", "INTEGER", "LONG", "FLOAT", "DOUBLE", "STRING", "COLOR", "VECTOR", "IMAGE",
 }
+_HELPER_SHADERS = ("image", "texture", "bump", "txt2d", "projection", "ogldraw", "ogltctrans", "oglt2d",
+                   "ogl13draw", "cgprogram")
+# Surface inputs whose image must not end up as the base colour.
+_OTHER_INPUTS = {"ambient", "transparency", "trans_glossy", "reflectivity", "reflect_glossy", "reflect",
+                 "index_of_refraction", "translucency", "incandescence", "inc_inten", "radiance", "shiny",
+                 "roughness", "displacement"}
 
 
 def _progid(shader: Element | None) -> str:
@@ -1151,22 +1482,117 @@ def _progid(shader: Element | None) -> str:
     return str(first) if isinstance(first, QuotedStr) and "." in first else ""
 
 
-def _shader_parameters(shader: Element | None) -> dict[str, object]:
-    if shader is None:
-        return {}
+def _shader_values(shader: Element) -> list[tuple[str, str, object]]:
+    """(name, type, value) of a shader's parameters and connections (type SHADER: the value is the name
+    of the connected shader). Most exporters write name, type, value; some write name, value, type."""
     values = shader.values
-    params: dict[str, object] = {}
-    for index in range(len(values) - 2):
+    # Skip the program id and the parameter counts that follow it.
+    index = 1 if _progid(shader) else 0
+    while index < len(values) and isinstance(values[index], (int, float)):
+        index += 1
+    out = []
+    while index + 3 <= len(values):
         name, middle, last = values[index:index + 3]
         if not isinstance(name, str):
-            continue
-        middle_type = isinstance(middle, str) and middle.upper() in _PARAM_TYPES
-        last_type = isinstance(last, str) and last.upper() in _PARAM_TYPES
-        if middle_type:
-            params.setdefault(name, last)
-        elif last_type:
-            params.setdefault(name, middle)
+            index += 1
+        elif isinstance(middle, str) and middle.upper() in _PARAM_TYPES:
+            out.append((name, middle.upper(), last))
+            index += 3
+        elif isinstance(last, str) and (last.upper() in _PARAM_TYPES or last.upper() == "SHADER"):
+            out.append((name, last.upper(), middle))
+            index += 3
+        elif middle == "" and last == "":
+            index += 3                       # an unconnected input
+        else:
+            index += 1
+    return out
+
+
+def _shader_parameters(shader: Element | None) -> dict[str, object]:
+    params: dict[str, object] = {}
+    for name, kind, value in _shader_values(shader) if shader is not None else ():
+        if kind != "SHADER":
+            params.setdefault(name.casefold(), value)
     return params
+
+
+def _surface_shader(material: Element, shaders: list[Element]) -> Element | None:
+    """The shader that defines the look: the one on the material's surface port, else (real-time
+    materials) the first that is not a texture or drawing helper."""
+    ports: dict[str, str] = {}
+    for block in (material, *material.children_of("")):
+        tokens = [str(token) for token in block.tokens]
+        start = 1 if block.tokens and _is_number(block.tokens[0]) else 0
+        for port, target in zip(tokens[start::2], tokens[start + 1::2]):
+            ports.setdefault(port.casefold(), target)
+    connected = ports.get("surface")
+    for shader in shaders:
+        if connected and shader.name == connected:
+            return shader
+
+    def is_helper(shader: Element) -> bool:
+        words = (shader.name + " " + _progid(shader)).casefold()
+        return any(word in words for word in _HELPER_SHADERS)
+
+    return next((shader for shader in shaders if not is_helper(shader)), shaders[0] if shaders else None)
+
+
+def _texture_layers(shaders: list[Element], surface: Element | None) -> list[TextureLayer]:
+    """Every image used by a material, with the role it plays: from the surface input it is connected to,
+    else (real-time shader chains carry no such information) from its names."""
+    values = {shader.name: _shader_values(shader) for shader in shaders}
+    inputs: dict[str, set[str]] = defaultdict(set)
+    if surface is not None:
+        queue = [(target, name) for name, kind, target in values[surface.name]
+                 if kind == "SHADER" and name.casefold() != "previous"]
+        while queue:
+            shader_name, surface_input = queue.pop()
+            if shader_name not in values or surface_input in inputs[shader_name]:
+                continue
+            inputs[shader_name].add(surface_input)
+            queue.extend((target, surface_input) for _name, kind, target in values[shader_name]
+                         if kind == "SHADER")
+    layers = []
+    for shader in shaders:
+        params = _shader_parameters(shader)
+        images = [(name, value) for name, kind, value in values[shader.name]
+                  if kind == "IMAGE" and isinstance(value, str) and value]
+        if not images:
+            images = [(name, params[name]) for name in ("tex", "texture")
+                      if isinstance(params.get(name), str) and params[name]][:1]
+        for name, image in images:
+            number = re.search(r"\d*$", name).group()  # type: ignore[union-attr]
+            uv_set = next(
+                (value for key in (f"tspace_id{number}", "tspace_id", "tspace_id1")
+                 if isinstance(value := params.get(key), str) and value), None,
+            )
+            role = _texture_role(inputs.get(shader.name, set()), f"{name} {shader.name} {image}")
+            layers.append(TextureLayer(image=image, uv_set=uv_set, role=role))
+    return layers
+
+
+def _texture_role(inputs: set[str], names: str) -> str:
+    names = names.casefold()
+    looks_normal = "normal" in names or bool(re.search(r"(?<![a-z])(norm|nrm)(?![a-z])", names))
+    if inputs:
+        roles = set()
+        for surface_input in map(str.casefold, inputs):
+            if "bump" in surface_input or "normal" in surface_input:
+                roles.add("NORMAL" if looks_normal or "normal" in surface_input else "BUMP")
+            elif "spec" in surface_input:
+                roles.add("SPECULAR")
+            elif surface_input in _OTHER_INPUTS:
+                roles.add("OTHER")
+            else:
+                roles.add("DIFFUSE")
+        return next(role for role in ("DIFFUSE", "NORMAL", "BUMP", "SPECULAR", "OTHER") if role in roles)
+    if looks_normal:
+        return "NORMAL"
+    if "bump" in names:
+        return "BUMP"
+    if "specular" in names or re.search(r"(?<![a-z])spec(?![a-z])", names):
+        return "SPECULAR"
+    return "DIFFUSE"
 
 
 def _color(params: dict[str, object], prefix: str, default: tuple[float, float, float, float]):

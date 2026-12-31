@@ -12,10 +12,13 @@ tries, in order:
 3. the same with other common image extensions (a `.tga` that was converted to `.png`, ...);
 4. optionally, a basename index of image files under the nearest ancestor that looks like a content root
    (contains `materialsrc`, `Pictures`, `textures` ...), ranked by how many trailing folder names match.
+   The index never starts at a drive or at the user's home folder (which has a `Pictures` folder of its
+   own), and stops after a fixed number of folder entries, nearest folders first.
 """
 
 from __future__ import annotations
 
+from collections import deque
 import os
 from pathlib import Path, PureWindowsPath
 import re
@@ -23,7 +26,8 @@ import re
 IMAGE_EXTENSIONS = (".tga", ".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".psd", ".dds",
                     ".exr", ".hdr", ".pic", ".sgi", ".rgb", ".webp")
 CONTENT_FOLDERS = {"materialsrc", "pictures", "textures", "materials", "maps", "images"}
-MAX_INDEX_FILES = 400_000
+MAX_INDEX_ENTRIES = 200_000
+SKIPPED_FOLDERS = {"appdata", "node_modules", "$recycle.bin", "system volume information"}
 
 
 def split_stored_path(stored: str) -> list[str]:
@@ -59,6 +63,7 @@ class ImageResolver:
         self._cache: dict[str, Path | None] = {}
         self._index: dict[str, list[Path]] | None = None
         self.max_levels = max_levels
+        self.search_stopped = False        # the index hit its limit, so files may have been missed
 
     # .................................................................. public
     def resolve(self, stored: str) -> Path | None:
@@ -138,20 +143,24 @@ class ImageResolver:
         if self._index is not None:
             return self._index
         index: dict[str, list[Path]] = {}
-        root = self._content_root()
-        total = 0
-        stack = [root]
-        while stack and total < MAX_INDEX_FILES:
-            current = stack.pop()
+        visited = 0
+        pending = deque([self._content_root()])
+        while pending and not self.search_stopped:
+            current = pending.popleft()        # breadth first: nearest folders first
             try:
                 with os.scandir(current) as entries:
                     for entry in entries:
+                        visited += 1
+                        if visited > MAX_INDEX_ENTRIES:
+                            self.search_stopped = True
+                            break
+                        name = entry.name.casefold()
                         try:
                             if entry.is_dir(follow_symlinks=False):
-                                stack.append(Path(entry.path))
-                            elif entry.name.casefold().endswith(IMAGE_EXTENSIONS):
-                                index.setdefault(entry.name.casefold(), []).append(Path(entry.path))
-                                total += 1
+                                if not name.startswith(".") and name not in SKIPPED_FOLDERS:
+                                    pending.append(entry.path)
+                            elif name.endswith(IMAGE_EXTENSIONS):
+                                index.setdefault(name, []).append(Path(entry.path))
                         except OSError:
                             continue
             except OSError:
@@ -162,9 +171,15 @@ class ImageResolver:
     def _content_root(self) -> Path:
         """Nearest ancestor (within max_levels) that contains a typical content folder."""
         directory = self.scene_path.parent
+        try:
+            home = Path.home().resolve()
+        except (OSError, RuntimeError):
+            home = None
         for level, candidate in enumerate((directory, *directory.parents)):
-            if level > self.max_levels:
+            if level > self.max_levels or candidate == candidate.parent:
                 break
+            if home is not None and home.is_relative_to(candidate):
+                break      # the home folder and everything above it hold unrelated files
             try:
                 names = {entry.name.casefold() for entry in os.scandir(candidate) if entry.is_dir()}
             except OSError:

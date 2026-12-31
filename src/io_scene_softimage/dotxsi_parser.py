@@ -12,7 +12,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import re
+import struct
 from typing import Iterator
+import zlib
 
 import numpy as np
 
@@ -33,6 +35,11 @@ _HEADER = re.compile(
     rb"^(?:\xef\xbb\xbf)?xsi\s+([0-9]{4})(txt|bin)\s+([0-9]{4})\s*$",
     re.IGNORECASE,
 )
+# A binary body may follow the header directly, without a line break.
+_BINARY_HEADER = re.compile(rb"^(?:\xef\xbb\xbf)?xsi\s+[0-9]{4}bin\s+[0-9]{4}", re.IGNORECASE)
+_LINE_BREAK = re.compile(rb"\r\n|\n|\r")
+_LINE_BREAK_TEXT = re.compile(r"\r\n|\n|\r")
+MAX_DECOMPRESSED = 1 << 30
 _HEADER_TEXT = re.compile(r"xsi\s+([0-9]{4})(txt|bin)\s+([0-9]{4})\s*", re.IGNORECASE)
 CFB_SIGNATURE = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
 
@@ -237,6 +244,14 @@ def iter_elements(text: str, line_offset: int = 0) -> Iterator[Element]:
         if char == "{":
             tail_start = max(segment, start - 1024)
             header = _HEADER_TAIL.search(text, tail_start, start)
+            if header is None and stack and _ends_value(text, segment, start):
+                # A block without a template name (dotXSI 3.5 wraps material ports in one).
+                _add_span(stack, source, segment, start)
+                element = Element("", "", source, start)
+                stack[-1].children.append(element)
+                stack.append(element)
+                segment = match.end()
+                continue
             if header is None:
                 raise DotXSIError(
                     f"Expected a template name before '{{' at line {source.line_of(start)}."
@@ -261,9 +276,16 @@ def iter_elements(text: str, line_offset: int = 0) -> Iterator[Element]:
             yield element
     if stack:
         raise DotXSIError(
-            f"Unclosed {stack[0].template} block starting at line {stack[0].line}."
+            f"Unclosed {stack[0].template or 'unnamed'} block starting at line {stack[0].line}."
         )
     _add_span(stack, source, segment, len(text))
+
+
+def _ends_value(text: str, segment: int, start: int) -> bool:
+    """Whether the text before a "{" ends with a separator (or is empty), so that no value or template
+    name belongs to the brace."""
+    before = text[segment:start].rstrip()
+    return not before or before[-1] in ",;"
 
 
 def _add_span(stack: list[Element], source: _Source, start: int, end: int) -> None:
@@ -282,8 +304,18 @@ def _add_span(stack: list[Element], source: _Source, start: int, end: int) -> No
 # ---------------------------------------------------------------------- header / file access
 def read_header(path) -> Header:
     with open(path, "rb") as stream:
-        first = stream.readline(256).rstrip(b"\r\n")
-    return header_from_line(first)
+        return header_from_line(split_header(stream.read(256))[0])
+
+
+def split_header(data: bytes) -> tuple[bytes, bytes | None]:
+    """The header line and the body that follows it (None when the file ends with the header)."""
+    binary = _BINARY_HEADER.match(data)
+    if binary is not None:
+        return binary.group(0), data[binary.end():]
+    line_break = _LINE_BREAK.search(data)
+    if line_break is None:
+        return data, None
+    return data[:line_break.start()], data[line_break.end():]
 
 
 def header_from_line(first: bytes) -> Header:
@@ -293,14 +325,9 @@ def header_from_line(first: bytes) -> Header:
             raise DotXSIError("This is a native Softimage scene; import it as .scn or .emdl.")
         shown = first[:64].decode("ascii", "replace")
         raise DotXSIError(f"Not a recognized dotXSI header: {shown!r}")
-    encoding = match.group(2).decode("ascii").lower()
-    if encoding == "bin":
-        raise DotXSIError(
-            "Binary dotXSI is not supported. Re-export the file from Softimage as ASCII text."
-        )
     return Header(
         version=match.group(1).decode("ascii"),
-        encoding=encoding,
+        encoding=match.group(2).decode("ascii").lower(),
         float_bits=int(match.group(3)),
         raw=first.decode("ascii", "replace"),
     )
@@ -308,22 +335,107 @@ def header_from_line(first: bytes) -> Header:
 
 def split_text(text: str) -> tuple[Header, str]:
     """Header and body of dotXSI text held in memory."""
-    first, separator, body = text.lstrip("﻿").partition("\n")
-    match = _HEADER_TEXT.fullmatch(first.rstrip("\r"))
+    parts = _LINE_BREAK_TEXT.split(text.lstrip("\ufeff"), maxsplit=1)
+    match = _HEADER_TEXT.fullmatch(parts[0])
     if not match:
-        raise DotXSIError(f"Not a recognized dotXSI header: {first[:64]!r}")
+        raise DotXSIError(f"Not a recognized dotXSI header: {parts[0][:64]!r}")
     if match.group(2).lower() == "bin":
-        raise DotXSIError(
-            "Binary dotXSI is not supported. Re-export the file from Softimage as ASCII text."
-        )
-    if not separator:
+        raise DotXSIError(BINARY_UNSUPPORTED)
+    if len(parts) < 2:
         raise DotXSIError("The dotXSI text contains a header but no body.")
-    return Header(match.group(1), "txt", int(match.group(3)), first), body
+    return Header(match.group(1), "txt", int(match.group(3)), parts[0]), _unix_lines(parts[1])
 
 
 def decode_body(data: bytes, warnings: list[str]) -> str:
     try:
-        return data.decode("utf-8-sig")
+        text = data.decode("utf-8-sig")
     except UnicodeDecodeError:
         warnings.append("The file is not UTF-8; decoded it as Windows-1252.")
-        return data.decode("cp1252", "replace")
+        text = data.decode("cp1252", "replace")
+    return _unix_lines(text)
+
+
+def _unix_lines(text: str) -> str:
+    """Line numbers in messages count "\\n"; files with bare "\\r" line ends have none."""
+    return text if "\n" in text else text.replace("\r", "\n")
+
+
+# ---------------------------------------------------------------------- binary bodies
+BINARY_UNSUPPORTED = (
+    "This binary dotXSI file is not supported (only bodies that are zlib-compressed text can be read). "
+    "Re-export the file from Softimage as ASCII text."
+)
+
+
+def decompress_body(body: bytes) -> bytes:
+    """Text of a binary dotXSI body. Only zlib-compressed text is understood: whole streams, and chunks
+    that start with their compressed size (and, in either order, their uncompressed size)."""
+    trimmed = body.lstrip(b" \t")
+    for candidate in dict.fromkeys((body, trimmed, trimmed.lstrip(b"\r\n"))):
+        for prefix in (0, 4):              # an optional uint32 size may precede the stream
+            text = _inflate_streams(candidate[prefix:])
+            if text is None:
+                continue
+            return _checked_text(text)
+        for header, size_index in (("<II", 1), ("<II", 0), ("<I", 0)):
+            text = _inflate_chunks(candidate, header, size_index)
+            if text is not None:
+                return _checked_text(text)
+    raise DotXSIError(BINARY_UNSUPPORTED)
+
+
+def _checked_text(text: bytes) -> bytes:
+    text = text.rstrip(b"\x00")
+    if not text or b"\x00" in text:
+        raise DotXSIError(BINARY_UNSUPPORTED)
+    return text
+
+
+def _is_zlib(data: bytes) -> bool:
+    return len(data) > 2 and data[0] & 0x0F == 8 and data[0] >> 4 <= 7 and (data[0] << 8 | data[1]) % 31 == 0
+
+
+def _inflate(data: bytes, room: int) -> tuple[bytes, bytes] | None:
+    """(output, unused input) of the zlib stream at the start of `data`, or None."""
+    if not _is_zlib(data):
+        return None
+    stream = zlib.decompressobj()
+    try:
+        output = stream.decompress(data, max(1, room))
+    except zlib.error:
+        return None
+    if not stream.eof:
+        if stream.unconsumed_tail:
+            raise DotXSIError("The compressed dotXSI body is too large to import.")
+        return None
+    return output, stream.unused_data
+
+
+def _inflate_streams(data: bytes) -> bytes | None:
+    out = bytearray()
+    while data:
+        result = _inflate(data, MAX_DECOMPRESSED - len(out))
+        if result is None:
+            return None
+        out += result[0]
+        data = result[1]
+    return bytes(out) or None
+
+
+def _inflate_chunks(data: bytes, header: str, size_index: int) -> bytes | None:
+    out = bytearray()
+    header_size = struct.calcsize(header)
+    position = 0
+    while position < len(data):
+        if position + header_size > len(data):
+            return None
+        size = struct.unpack_from(header, data, position)[size_index]
+        position += header_size
+        if size <= 0 or position + size > len(data):
+            return None
+        result = _inflate(data[position:position + size], MAX_DECOMPRESSED - len(out))
+        if result is None or result[1]:
+            return None
+        out += result[0]
+        position += size
+    return bytes(out) or None

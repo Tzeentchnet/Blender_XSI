@@ -12,7 +12,7 @@ from bpy.props import BoolProperty, CollectionProperty, EnumProperty, FloatPrope
 from bpy_extras.io_utils import ImportHelper
 
 from . import blender_scene, dotxsi, native_import
-from .native_scn import scene as native_scene
+from .native_scn import cfb, records, scene as native_scene
 
 EXTENSIONS = {".xsi", ".scn", ".emdl"}
 
@@ -77,6 +77,10 @@ class SOFTIMAGE_OT_import(bpy.types.Operator, ImportHelper):
     set_scene_frames: BoolProperty(
         name="Set Frame Range", description="Use the file's frame range and rate for the scene", default=True,
     )
+
+    def invoke(self, context, _event):
+        # Dropped files already have a path: show the options instead of the file browser.
+        return self.invoke_popup(context)
 
     def draw(self, _context):
         layout = self.layout
@@ -157,7 +161,7 @@ def import_file(context, path: Path, options: blender_scene.ImportOptions, repor
         else:
             report({"ERROR"}, f"Unsupported Softimage file extension: {extension or '(none)'}")
             return None
-    except (OSError, dotxsi.DotXSIError, ValueError) as error:
+    except (OSError, dotxsi.DotXSIError, cfb.CFBError, records.Lost, ValueError) as error:
         report({"ERROR"}, f"Cannot import {path.name}: {error}")
         return None
     except Exception as error:  # noqa: BLE001 - report anything unexpected instead of crashing the UI

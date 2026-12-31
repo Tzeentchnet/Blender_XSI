@@ -12,9 +12,13 @@ HANDLE_AUTO_CLAMPED = 3
 
 
 class ActionWriter:
-    """One action holding a slot per animated datablock (objects, armatures, shape-key blocks)."""
+    """One action holding a slot per animated datablock (objects, armatures, shape-key blocks).
 
-    def __init__(self, name: str):
+    `assign` tells which datablocks start to play the action: "ALL", "FREE" (those without an action) or
+    "NONE" (further clips; the action is kept with a fake user and can be assigned later)."""
+
+    def __init__(self, name: str, assign: str = "ALL"):
+        self.assign = assign
         self.action = bpy.data.actions.new(name)
         self.layer = self.action.layers.new("Softimage")
         self.strip = self.layer.strips.new(type="KEYFRAME")
@@ -29,8 +33,9 @@ class ActionWriter:
             slot = self.action.slots.new(id_type=datablock.id_type, name=datablock.name)
             bag = self.strip.channelbag(slot, ensure=True)
             animation_data = datablock.animation_data_create()
-            animation_data.action = self.action
-            animation_data.action_slot = slot
+            if self.assign == "ALL" or (self.assign == "FREE" and animation_data.action is None):
+                animation_data.action = self.action
+                animation_data.action_slot = slot
             self._bags[key] = bag
         return bag
 
@@ -63,6 +68,8 @@ class ActionWriter:
             curve.group = channel_group
         count = len(frames)
         points = curve.keyframe_points
+        if len(points):
+            points.clear()       # a repeated channel replaces the earlier keys
         points.add(count)
         points.foreach_set("co", np.column_stack((frames, values)).astype(np.float32).ravel())
         mode = interpolation.upper()
@@ -88,6 +95,8 @@ class ActionWriter:
             self.action.use_frame_range = True
             self.action.frame_start = frame_start
             self.action.frame_end = frame_end
+        if self.assign != "ALL":
+            self.action.use_fake_user = True
         return self.action
 
 

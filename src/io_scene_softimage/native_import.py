@@ -98,8 +98,10 @@ def _mesh(so, notes: list[str]) -> Mesh | None:
         return None
     sizes = np.fromiter((len(p) for p in polygons), dtype=np.int32, count=len(polygons))
     corners = np.fromiter((i for p in polygons for i in p), dtype=np.int32, count=int(sizes.sum()))
-    mesh = Mesh(points=np.asarray(points, dtype=np.float64).reshape(-1, 3), polygon_sizes=sizes,
-                corner_vertices=corners)
+    points = np.asarray(points, dtype=np.float64).reshape(-1, 3)
+    if so.center is not None:
+        points = points @ so.center[:3, :3].T + so.center[:3, 3]
+    mesh = Mesh(points=points, polygon_sizes=sizes, corner_vertices=corners)
     # Materials: the object's material, then cluster materials (polygon clusters).
     names = [so.material] if so.material else []
     index = np.zeros(len(sizes), dtype=np.int32)
@@ -126,11 +128,14 @@ def _mesh(so, notes: list[str]) -> Mesh | None:
                     name += "_"
                 mesh.uv_layers[name] = np.asarray(uv.corners, dtype=np.float64)
     weights = getattr(so, "envelope", None)
-    if weights:
-        mesh.envelope_weights = {
-            name: (np.asarray(v, dtype=np.int64), np.asarray(w, dtype=np.float64))
-            for name, (v, w) in weights.items()
-        }
+    outside = set()
+    for name, (vertices, values) in (weights or {}).items():
+        vertices, values = np.asarray(vertices, dtype=np.int64), np.asarray(values, dtype=np.float64)
+        outside.update(vertices[(values < -0.01) | (values > 1.01)].tolist())
+        mesh.envelope_weights[name] = (vertices, np.clip(values, 0.0, 1.0))
+    if outside:
+        notes.append(f"{len(outside)} vertices had envelope weights below 0 % or above 100 %, which Blender "
+                     "cannot store; they were limited to that range")
     return mesh
 
 
@@ -171,40 +176,33 @@ def _matrix_transform(matrix: np.ndarray) -> Transform:
 
 
 def _bind_poses(sc, converted: dict[int, SceneObject]) -> int:
-    """Base poses (armature rest) from envelope bind matrices.
+    """Base poses (armature rest, world space) from envelope bind matrices.
 
-    Bind globals are derived top-down: a node with a bind matrix uses it; a node without one (chain roots
-    and effectors between deformers, helpers) keeps its saved local transform relative to its parent's
-    bind global; a top-level node without one uses its saved global pose. Local bind = parent bind^-1 @
-    bind."""
+    Only nodes whose bind pose differs from their stored transform need one. The rest follow from their
+    parent: a node without a bind matrix (chain roots and effectors between deformers, helpers) keeps its
+    saved local transform relative to its parent's bind pose, or its saved global pose at the top."""
     if not any(getattr(so, "bind_matrix", None) is not None for so in sc.objects):
         return 0
-    bind_global: dict[int, np.ndarray] = {}
     count = 0
-
-    def local_of(node: SceneObject) -> np.ndarray:
-        t = node.transform
-        return convert.transform_matrix(t.position, t.rotation, t.scale, t.rotation_order, t.quaternion)
 
     def visit(so, parent_bind):
         nonlocal count
         node = converted.get(id(so))
         if node is None:
             return
-        own = getattr(so, "bind_matrix", None)
-        if own is not None:
-            global_bind = own
-            local = np.linalg.solve(parent_bind, own) if parent_bind is not None else own
-            if not np.allclose(local, local_of(node), atol=1e-4):
-                node.base_pose = _matrix_transform(local)
+        local = convert.local_matrix(node.transform)
+        bind = getattr(so, "bind_matrix", None)
+        if bind is not None:
+            expected = parent_bind @ local if parent_bind is not None else local
+            if not np.allclose(bind, expected, atol=1e-4):
+                node.base_pose = Transform(matrix=tuple(map(tuple, np.asarray(bind).tolist())))
                 count += 1
         elif parent_bind is not None:
-            global_bind = parent_bind @ local_of(node)
+            bind = parent_bind @ local
         else:
-            global_bind = _global_matrix(so.glob)
-        bind_global[id(so)] = global_bind
+            bind = _global_matrix(so.glob)
         for child in so.children:
-            visit(child, global_bind)
+            visit(child, bind)
 
     for root in sc.roots:
         visit(root, None)
@@ -270,11 +268,27 @@ def to_model(sc) -> Scene:
     for root in sc.roots:
         scene.objects.append(convert_node(root))
     scene.link_parents()
-    deformers = {name.casefold() for so in sc.objects for name in (getattr(so, "envelope", None) or {})}
-    for node in scene.walk():
-        if node.name.casefold() in deformers and not node.bone_role:
+    unidentified = set()
+    for so in sc.objects:
+        mesh = converted[id(so)].mesh if id(so) in converted else None
+        if mesh is None:
+            continue
+        mesh.envelope_nodes = {
+            name: converted[id(deformer)]
+            for name, deformer in so.envelope_nodes.items() if id(deformer) in converted
+        }
+        for node in mesh.envelope_nodes.values():
+            node.bone_role = node.bone_role or "DEFORMER"
+        unidentified.update(name.casefold() for name in mesh.envelope_weights
+                            if name not in mesh.envelope_nodes)
+    for node in scene.walk() if unidentified else ():
+        if node.name.casefold() in unidentified and not node.bone_role:
             node.bone_role = "DEFORMER"
     moved = _bind_poses(sc, converted)
+    for so in sc.objects:
+        node = converted.get(id(so))
+        if node is not None and node.mesh is not None and node.mesh.envelope_weights and so.envelope_bind is not None:
+            node.base_pose = Transform(matrix=tuple(map(tuple, so.envelope_bind.tolist())))
     if moved:
         scene.metadata["bind_pose_differs"] = moved
     expressions = sum(len(so.expressions) for so in sc.objects)

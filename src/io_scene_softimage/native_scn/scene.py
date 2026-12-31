@@ -6,6 +6,7 @@ Classes and parameters are identified by GUID (stable across files); the per-fil
 indices into the stream's GUID table. The GUIDs below were identified from scenes generated for this
 purpose (tools/sicapture/softimage/gen_scn_corpus.py) by comparing them with Softimage's own answers.
 """
+import math
 from pathlib import Path
 
 import numpy as np
@@ -179,6 +180,12 @@ GENERATOR_PARAMS = {
     "9a01c2c1-9b31-11d5-aeef-0090275802c9": "method",
 }
 
+# Center operator ("move center"): scaling, rotation (degrees), translation; scaling orientation.
+CENTER_OP = "08420bb0-f664-11d2-912f-00a0244eeb76"
+CENTER_PARAMS = tuple(tuple("08420bb%d-f664-11d2-912f-00a0244eeb76" % i for i in range(n, n + 3)) for n in (1, 4, 7))
+CENTER_ORIENTATION = tuple("c9d4feb%d-9312-11d3-848f-00a0c961747d" % i for i in (5, 6, 7))
+P_MUTE = "3aee24e1-8d73-11d3-aaf3-009027bc38c1"      # first parameter of every operator
+
 P_NAME = "2b91c031-677a-11d1-b0cf-00a024c79287"
 # Visibility property: view and render visibility (off on cameras, which Softimage hides from renders).
 P_VIEW_VISIBILITY = "d636f4d0-d94b-11d1-b0ed-00a024c79287"
@@ -212,6 +219,17 @@ KINE_LOCAL = {
 _KINE_LOCAL_CHANNELS = {
     guid: (key, index) for key, guids in KINE_LOCAL.items() for index, guid in enumerate(guids)
 }
+
+
+def _text(value, default):
+    return value if isinstance(value, str) and value else default
+
+
+def _number(value, default):
+    """A finite number, or the default when a damaged record gives something else."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+        return float(value)
+    return default
 
 
 class Transform:
@@ -252,7 +270,10 @@ class SceneObject:
         # scl / quat; expressions driving parameters (text, not evaluated).
         self.animation = []
         self.expressions = []
-        self.envelope = None       # {deformer name: (vertex indices, weights 0..1)} for enveloped meshes
+        self.envelope = None       # {deformer name: (vertex indices, weights, 1.0 = 100 %)} for enveloped meshes
+        self.envelope_nodes = {}   # {deformer name in `envelope`: SceneObject}, where the file identifies it
+        self.envelope_bind = None  # enveloped meshes: their own Softimage global 4x4 matrix at bind time
+        self.center = None         # 4x4 matrix that the live Center operators apply to the points (see _center)
         self.view_visible = True
         self.render_visible = True
         self.bind_matrix = None    # deformers: Softimage global 4x4 matrix at bind time
@@ -268,6 +289,13 @@ class SceneObject:
         yield self
         for c in self.children:
             yield from c.walk()
+
+    def ancestors(self):
+        """The object itself, its parent, and so on."""
+        node = self
+        while node is not None:
+            yield node
+            node = node.parent
 
     def __repr__(self):
         return "<SceneObject %s %s pos=%s>" % (self.name, self.kind, self.local.pos)
@@ -327,7 +355,7 @@ class Scene:
         made = {}
         for o in st.objects:
             if self._kind(st, o) == "x3d":
-                so = SceneObject(o.params.get(ctx["name"], "?"))
+                so = SceneObject(_text(o.params.get(ctx["name"]), "?"))
                 so.handle = o.handle
                 made[o.handle] = so
         for o in st.objects:
@@ -341,8 +369,10 @@ class Scene:
                 k = self._kind(st, ref)
                 if k == "x3d" and h in made:
                     child = made[h]
-                    child.parent = so
-                    so.children.append(child)
+                    # A damaged file may give an object two parents, or make it its own ancestor.
+                    if child.parent is None and not any(child is above for above in so.ancestors()):
+                        child.parent = so
+                        so.children.append(child)
                 elif k == "body":
                     self._read_body(ctx, ref, so)
         model = self._model_object(storage, st, ctx, made)
@@ -624,7 +654,7 @@ class Scene:
         Returns None for Scene_Root (top-level objects stay roots)."""
         if "/Scene.Models/" not in storage:
             return None
-        so = SceneObject(st.root_params.get(ctx["name"], storage.rsplit("/", 1)[-1]))
+        so = SceneObject(_text(st.root_params.get(ctx["name"]), storage.rsplit("/", 1)[-1]))
         so.kind = "model"
         so.handle = None
         referenced = {h for o in st.objects for h, _c, _p in o.refs}
@@ -697,11 +727,36 @@ class Scene:
             else:
                 so.light = camlight.read_light(st, so.primitive)
         if so.kind == "polymsh":
+            so.center = self._center(st, so.primitive)
             so.ops = self._stack_ops(st, so.primitive)
             if so.mesh is None:
                 so.generator = self._generator(st, so.primitive, shape)
                 if so.generator is None and mesh_error is not None:
                     self.warnings.append("%s: mesh not decoded (%s)" % (so.name, mesh_error))
+            if so.center is not None:            # applied by the importer
+                for ops in (so.ops, (so.generator or {}).get("ops", [])):
+                    ops[:] = [name for name in ops if name != "center"]
+
+    @staticmethod
+    def _center(st, polymsh):
+        """The transform of the polymsh's live Center operators, or None. "Move center" leaves the mesh where it
+        is: it changes the object's transform and moves the points the other way. The transform is saved as
+        changed, but the saved points (and a live generator's) are those from before the operator."""
+        ops = {h: st.by_handle[h] for h, _c, _p in polymsh.refs
+               if h in st.by_handle and st.guid(st.by_handle[h].pbase) == CENTER_OP}
+        matrix = None
+        for _handle, op in sorted(ops.items()):          # handles follow the order of creation
+            values = {st.guid(pid): v for pid, v in op.params.items()}
+            if values.get(P_MUTE) is True:
+                continue
+            if any(values.get(guid) for guid in CENTER_ORIENTATION):
+                return None                              # scaling along other axes: not seen often enough to trust
+            scale, rotation, position = (
+                tuple(_number(values.get(guid), default) for guid in guids)
+                for guids, default in zip(CENTER_PARAMS, (1.0, 0.0, 0.0)))
+            step = convert.transform_matrix(position, rotation, scale)
+            matrix = step if matrix is None else step @ matrix
+        return matrix
 
     def _read_animation(self, st, state, so):
         from . import animation
@@ -770,7 +825,7 @@ class Scene:
         p = state.params
         for key, idl in ids.items():
             cur = getattr(tr, key)
-            setattr(tr, key, [p.get(i, cur[n]) if i is not None else cur[n] for n, i in enumerate(idl)])
+            setattr(tr, key, [_number(p.get(i), cur[n]) if i is not None else cur[n] for n, i in enumerate(idl)])
 
     def find(self, name):
         for o in self.objects:
